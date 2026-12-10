@@ -1,0 +1,1262 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  BookOpen,
+  Boxes,
+  CheckCircle2,
+  Clock,
+  Cpu,
+  CreditCard,
+  Factory,
+  Hand,
+  PackageCheck,
+  Play,
+  Radar,
+  Truck,
+  Wallet,
+  Wrench,
+} from 'lucide-react';
+import { branchManager } from '../db/branchManager';
+import { RecordData } from '../omd/evaluator';
+import { parseOmd } from '../omd/parser';
+import { AssetHistoryEvent, OmdConfig, OmdModuleRecord } from '../omd/types';
+import { DemoUser } from '../types/auth';
+import { parseMultiLineNotebook } from '../utils/quickCapture';
+
+interface ControlTowerProps {
+  currentUser: DemoUser;
+  modules: OmdModuleRecord[];
+  onOpenModule: (moduleId: string) => void;
+}
+
+function formatShortTime(iso: unknown): string {
+  const str = String(iso ?? '').trim();
+  if (!str) return '—';
+  const d = new Date(str);
+  if (Number.isNaN(d.getTime())) return str;
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function formatElapsedSince(iso: unknown): string {
+  const str = String(iso ?? '').trim();
+  if (!str) return '';
+  const ms = Date.parse(str);
+  if (Number.isNaN(ms)) return '';
+  const mins = Math.max(1, Math.round((Date.now() - ms) / 60000));
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return `${hrs}h ${rem}m`;
+}
+
+export const ControlTower: React.FC<ControlTowerProps> = ({
+  currentUser,
+  modules,
+  onOpenModule,
+}) => {
+  const isClusters = currentUser.companyId === 'nimsme_clusters';
+  const canSwitchTenant = currentUser.role === 'admin' || currentUser.role === 'owner';
+
+  const [clusterScope, setClusterScope] = useState<string>(
+    currentUser.outletId === 'HQ' ? 'ALL' : currentUser.outletId,
+  );
+  const [dataByRole, setDataByRole] = useState<{
+    machines: RecordData[];
+    raw: RecordData[];
+    pos: RecordData[];
+    batches: RecordData[];
+    fg: RecordData[];
+    sales: RecordData[];
+    expenses: RecordData[];
+  }>({
+    machines: [],
+    raw: [],
+    pos: [],
+    batches: [],
+    fg: [],
+    sales: [],
+    expenses: [],
+  });
+  const [assetLogs, setAssetLogs] = useState<AssetHistoryEvent[]>([]);
+  const [selectedAssetCode, setSelectedAssetCode] = useState<string>('');
+  const [entryTab, setEntryTab] = useState<'tap_pad' | 'notebook'>('tap_pad');
+
+  // Tap-Pad state (zero typing!)
+  const [tapMachine, setTapMachine] = useState<string>('');
+  const [tapMaterial, setTapMaterial] = useState<string>('');
+  const [tapFg, setTapFg] = useState<string>('');
+  const [tapQtyKg, setTapQtyKg] = useState<number>(25);
+  const [tapOutputPcs, setTapOutputPcs] = useState<number>(100);
+  const [tapArtisan, setTapArtisan] = useState<string>('');
+
+  // Multi-Line Notebook Register
+  const [notebookText, setNotebookText] = useState<string>('');
+  const [actionBanner, setActionBanner] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busyOp, setBusyOp] = useState(false);
+
+  const findCfg = useCallback(
+    (suffix: string): { mod?: OmdModuleRecord; cfg?: OmdConfig } => {
+      const mod = modules.find(
+        (m) => m.id === suffix || m.id === `cl_${suffix}` || m.id.endsWith(suffix),
+      );
+      if (!mod) return {};
+      const parsed = parseOmd(mod.source);
+      return parsed.ok ? { mod, cfg: parsed.config } : { mod };
+    },
+    [modules],
+  );
+
+  const machRef = useMemo(() => findCfg('machines'), [findCfg]);
+  const rawRef = useMemo(() => findCfg('raw_materials'), [findCfg]);
+  const poRef = useMemo(() => findCfg('purchase_orders'), [findCfg]);
+  const batchRef = useMemo(() => findCfg('batch_log'), [findCfg]);
+  const fgRef = useMemo(() => findCfg('finished_goods'), [findCfg]);
+  const salesRef = useMemo(
+    () =>
+      findCfg(isClusters ? 'sales_orders' : 'outlet_sales'),
+    [findCfg, isClusters],
+  );
+  const expRef = useMemo(
+    () =>
+      findCfg(isClusters ? 'expenses' : 'expenses_ledger'),
+    [findCfg, isClusters],
+  );
+
+  const loadAll = useCallback(async () => {
+    const readIf = async (cfg?: OmdConfig) =>
+      cfg ? branchManager.readBranchSnapshot(cfg, currentUser) : [];
+
+    const [machines, raw, pos, batches, fg, sales, expenses, logs] =
+      await Promise.all([
+        readIf(machRef.cfg),
+        readIf(rawRef.cfg),
+        readIf(poRef.cfg),
+        readIf(batchRef.cfg),
+        readIf(fgRef.cfg),
+        readIf(salesRef.cfg),
+        readIf(expRef.cfg),
+        branchManager.getAssetLogs(currentUser.companyId, currentUser),
+      ]);
+
+    setDataByRole({ machines, raw, pos, batches, fg, sales, expenses });
+    setAssetLogs(logs);
+  }, [
+    currentUser,
+    machRef.cfg,
+    rawRef.cfg,
+    poRef.cfg,
+    batchRef.cfg,
+    fgRef.cfg,
+    salesRef.cfg,
+    expRef.cfg,
+  ]);
+
+  useEffect(() => {
+    setClusterScope(currentUser.outletId === 'HQ' ? 'ALL' : currentUser.outletId);
+  }, [currentUser.outletId, currentUser.companyId]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const filterTenant = useCallback(
+    (rows: RecordData[]) => {
+      if (clusterScope === 'ALL') return rows;
+      return rows.filter((r) => {
+        const t = String(r.cluster_id ?? r.outlet_id ?? '');
+        return !t || t === clusterScope;
+      });
+    },
+    [clusterScope],
+  );
+
+  const machines = useMemo(
+    () => filterTenant(dataByRole.machines),
+    [dataByRole.machines, filterTenant],
+  );
+  const rawMaterials = useMemo(
+    () => filterTenant(dataByRole.raw),
+    [dataByRole.raw, filterTenant],
+  );
+  const purchaseOrders = useMemo(
+    () => filterTenant(dataByRole.pos),
+    [dataByRole.pos, filterTenant],
+  );
+  const batches = useMemo(
+    () => filterTenant(dataByRole.batches),
+    [dataByRole.batches, filterTenant],
+  );
+  const finishedGoods = useMemo(
+    () => filterTenant(dataByRole.fg),
+    [dataByRole.fg, filterTenant],
+  );
+  const salesOrders = useMemo(
+    () => filterTenant(dataByRole.sales),
+    [dataByRole.sales, filterTenant],
+  );
+  const expenses = useMemo(
+    () => filterTenant(dataByRole.expenses),
+    [dataByRole.expenses, filterTenant],
+  );
+
+  const readyMachines = machines.filter((m) => m.status === 'Operational');
+  const selectedAsset = machines.find(
+    (m) => String(m.machine_code) === selectedAssetCode,
+  );
+  const selectedAssetLogs = assetLogs.filter(
+    (l) => l.assetKey === selectedAssetCode,
+  );
+
+  useEffect(() => {
+    if (!tapMachine && readyMachines.length > 0) {
+      setTapMachine(String(readyMachines[0].machine_code));
+    }
+    if (!tapMaterial && rawMaterials.length > 0) {
+      setTapMaterial(String(rawMaterials[0].sku_code));
+    }
+    if (!tapFg && finishedGoods.length > 0) {
+      setTapFg(String(finishedGoods[0].fg_sku));
+    }
+  }, [readyMachines, rawMaterials, finishedGoods, tapMachine, tapMaterial, tapFg]);
+
+  const runSafe = async (fn: () => Promise<void>, successText: string) => {
+    setActionError(null);
+    setActionBanner(null);
+    setBusyOp(true);
+    try {
+      await fn();
+      await loadAll();
+      setActionBanner(successText);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Operation failed');
+    } finally {
+      setBusyOp(false);
+    }
+  };
+
+  const handleTapSubmitBatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!batchRef.cfg || !tapMachine || !tapMaterial) return;
+    const machObj = machines.find((m) => String(m.machine_code) === tapMachine);
+    const tenantVal = String(
+      machObj?.cluster_id ??
+        machObj?.outlet_id ??
+        (clusterScope !== 'ALL'
+          ? clusterScope
+          : isClusters
+            ? 'MOTHKUR_HANDLOOM'
+            : 'OUTLET-A'),
+    );
+
+    const draft: RecordData = {
+      ...(isClusters ? { cluster_id: tenantVal } : { outlet_id: tenantVal }),
+      machine_code: tapMachine,
+      material_sku: tapMaterial,
+      fg_sku: tapFg,
+      qty_issued_kg: tapQtyKg,
+      good_output_pcs: tapOutputPcs,
+      status: 'Running',
+      ...(isClusters
+        ? { artisan_name: tapArtisan.trim() || `${tapMachine} Artisan Team` }
+        : { operator_notes: `Logged via 2D Control Tower Tap Pad` }),
+    };
+
+    await runSafe(
+      () =>
+        branchManager
+          .createRecordWithAutomation(batchRef.cfg!, draft, modules, currentUser)
+          .then(() => undefined),
+      `Started batch on ${tapMachine} using ${tapMaterial} (${tapQtyKg}kg → ${tapOutputPcs} pcs)`,
+    );
+  };
+
+  const handleNotebookBulkSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!batchRef.cfg || !notebookText.trim()) return;
+    const drafts = parseMultiLineNotebook(notebookText, batchRef.cfg);
+    if (drafts.length === 0) {
+      setActionError(
+        'Could not parse notebook lines. Include machine code & kg/pcs (e.g. "LOOM-02 CRM-001 10kg 42pcs").',
+      );
+      return;
+    }
+
+    await runSafe(async () => {
+      for (const d of drafts) {
+        const mach = machines.find(
+          (m) => String(m.machine_code) === String(d.machine_code ?? ''),
+        );
+        const tenantVal = String(
+          mach?.cluster_id ??
+            mach?.outlet_id ??
+            (clusterScope !== 'ALL'
+              ? clusterScope
+              : isClusters
+                ? 'MOTHKUR_HANDLOOM'
+                : 'OUTLET-A'),
+        );
+        await branchManager.createRecordWithAutomation(
+          batchRef.cfg!,
+          {
+            ...d,
+            ...(isClusters ? { cluster_id: tenantVal } : { outlet_id: tenantVal }),
+            fg_sku: d.fg_sku ?? tapFg,
+            ...(isClusters && !d.artisan_name
+              ? { artisan_name: 'Paper Register Entry' }
+              : {}),
+          },
+          modules,
+          currentUser,
+        );
+      }
+      setNotebookText('');
+    }, `Logged ${drafts.length} handwritten notebook entries across isolated branches.`);
+  };
+
+  const handleTransition = async (
+    cfg: OmdConfig | undefined,
+    rec: RecordData,
+    transitionName: string,
+    msg: string,
+  ) => {
+    if (!cfg?.workflow) return;
+    const tr = cfg.workflow.transitions.find((t) => t.name === transitionName);
+    if (!tr) return;
+    await runSafe(
+      () =>
+        branchManager
+          .executeWorkflowTransition(cfg, rec, tr, modules, currentUser)
+          .then(() => undefined),
+      msg,
+    );
+  };
+
+  const handleMarkPaid = async (
+    cfg: OmdConfig | undefined,
+    rec: RecordData,
+    idLabel: string,
+  ) => {
+    if (!cfg) return;
+    await runSafe(
+      () => branchManager.markRecordPaid(cfg, rec, currentUser).then(() => undefined),
+      `Marked ${idLabel} as Paid (timestamp recorded).`,
+    );
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Control Tower Header */}
+      <div className="bg-slate-900 text-white rounded-2xl p-5 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2">
+            <Radar className="w-5 h-5 text-emerald-400" />
+            <h2 className="text-lg font-bold tracking-tight">
+              2D Live Operational Control Tower
+            </h2>
+            <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+              Live Floor Map
+            </span>
+          </div>
+          <p className="text-xs text-slate-300">
+            See what is moving, idle, delayed, or flagged—tap any machine, batch, PO, or
+            payment to act directly.
+          </p>
+        </div>
+
+        {canSwitchTenant && (
+          <div className="flex flex-wrap items-center gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
+            {(isClusters
+              ? [
+                  { id: 'ALL', label: 'All Clusters (ni-msme)' },
+                  { id: 'MOTHKUR_HANDLOOM', label: 'Mothkur Handloom' },
+                  { id: 'PEMBARTHY_METALWARE', label: 'Pembarthy Metalware' },
+                ]
+              : [
+                  { id: 'ALL', label: 'All Plants' },
+                  { id: 'OUTLET-A', label: 'Plant A' },
+                  { id: 'OUTLET-B', label: 'Outlet B' },
+                ]
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setClusterScope(opt.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                  clusterScope === opt.id
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {actionBanner && (
+        <div className="px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          <span>{actionBanner}</span>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="px-4 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{actionError}</span>
+        </div>
+      )}
+
+      {/* 4-ZONE 2D PIPELINE GRID */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        {/* ZONE 1: INBOUND RAW MATERIALS & POs */}
+        <div className="xl:col-span-3 bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden flex flex-col">
+          <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Boxes className="w-4 h-4 text-amber-600" />
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                1. Raw Materials &amp; POs
+              </h3>
+            </div>
+            {poRef.mod && (
+              <button
+                type="button"
+                onClick={() => onOpenModule(poRef.mod!.id)}
+                className="text-[11px] font-medium text-indigo-600 hover:underline"
+              >
+                POs →
+              </button>
+            )}
+          </div>
+
+          <div className="p-4 space-y-3 flex-1 overflow-y-auto max-h-[460px]">
+            {rawMaterials.map((rm) => {
+              const qty = Number(rm.available_stock_kg ?? 0);
+              const isLow = rm.stock_status !== 'In_Stock';
+              const pct = Math.min(100, Math.round((qty / (isClusters ? 200 : 1200)) * 100));
+              return (
+                <div
+                  key={String(rm.sku_code)}
+                  className={`p-2.5 rounded-xl border text-xs ${
+                    isLow
+                      ? 'bg-rose-50/70 border-rose-200'
+                      : 'bg-slate-50/70 border-slate-200'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-bold text-[11px] text-slate-800">
+                      {String(rm.sku_code)}
+                    </span>
+                    <span
+                      className={`font-mono font-semibold ${
+                        isLow ? 'text-rose-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {qty} kg
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-700 truncate mt-0.5">
+                    {String(rm.material_name)}
+                  </div>
+                  <div className="mt-1.5 h-1.5 w-full bg-slate-200 rounded-full overflow-hidden">
+                    <div
+                      className={`h-full rounded-full ${
+                        isLow ? 'bg-rose-500' : 'bg-emerald-500'
+                      }`}
+                      style={{ width: `${Math.max(8, pct)}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+
+            {purchaseOrders.length > 0 && (
+              <div className="pt-2 border-t border-slate-200 space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1">
+                  <Truck className="w-3.5 h-3.5 text-indigo-500" />
+                  Incoming POs ({purchaseOrders.length})
+                </div>
+                {purchaseOrders.map((po) => {
+                  const isDelayed = po.po_status === 'Delayed';
+                  const isReceived = po.po_status === 'Received';
+                  const isUnpaid = po.payment_status !== 'Paid';
+                  const receiveTr = isClusters ? 'receive_cl_po' : 'receive_po';
+                  return (
+                    <div
+                      key={String(po.po_id)}
+                      className={`p-2.5 rounded-xl border text-[11px] space-y-1.5 ${
+                        isDelayed
+                          ? 'bg-rose-50 border-rose-300'
+                          : isReceived
+                            ? 'bg-emerald-50/50 border-emerald-200'
+                            : 'bg-amber-50/50 border-amber-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-mono font-bold text-slate-900">
+                          {String(po.po_id)}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                            isDelayed
+                              ? 'bg-rose-600 text-white'
+                              : isReceived
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-amber-200 text-amber-900'
+                          }`}
+                        >
+                          {String(po.po_status)}
+                        </span>
+                      </div>
+                      <div className="text-slate-600 truncate">
+                        {String(po.material_sku)} · {String(po.ordered_qty_kg)}kg ·{' '}
+                        {String(po.supplier_name)}
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        ETA: {formatShortTime(po.expected_delivery_at)}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {!isReceived && (
+                          <button
+                            type="button"
+                            disabled={busyOp}
+                            onClick={() =>
+                              void handleTransition(
+                                poRef.cfg,
+                                po,
+                                receiveTr,
+                                `Received ${String(po.po_id)} & added ${String(
+                                  po.ordered_qty_kg,
+                                )}kg to stock.`,
+                              )
+                            }
+                            className="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-semibold"
+                          >
+                            Receive &amp; Restock
+                          </button>
+                        )}
+                        {isUnpaid && (
+                          <button
+                            type="button"
+                            disabled={busyOp}
+                            onClick={() =>
+                              void handleMarkPaid(poRef.cfg, po, String(po.po_id))
+                            }
+                            className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold"
+                          >
+                            Mark Paid
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* ZONE 2: 2D SHOP FLOOR MACHINES / LOOMS */}
+        <div className="xl:col-span-5 bg-slate-950 text-slate-100 rounded-2xl border border-slate-800 shadow-sm overflow-hidden flex flex-col">
+          <div className="px-4 py-3 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Cpu className="w-4 h-4 text-indigo-400" />
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                2. 2D Shop Floor — Tap Any Asset
+              </h3>
+            </div>
+            <div className="flex items-center gap-2 text-[10px] font-mono">
+              <span className="text-emerald-400">● Running</span>
+              <span className="text-sky-400">● Ready</span>
+              <span className="text-amber-400">● Maint</span>
+            </div>
+          </div>
+
+          <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {machines.map((m) => {
+              const code = String(m.machine_code);
+              const status = String(m.status);
+              const isBusy = status === 'Busy';
+              const isMaint = status === 'Maintenance' || status === 'Offline';
+              const isSelected = selectedAssetCode === code;
+              const activeBatch = batches.find(
+                (b) =>
+                  String(b.machine_code) === code &&
+                  (b.status === 'Running' || b.status === 'QC_Hold'),
+              );
+              const hasMistake = activeBatch?.status === 'QC_Hold';
+
+              return (
+                <button
+                  key={code}
+                  type="button"
+                  onClick={() => {
+                    setSelectedAssetCode(code);
+                    if (status === 'Operational') setTapMachine(code);
+                  }}
+                  className={`text-left p-3.5 rounded-xl border transition-all relative overflow-hidden ${
+                    isSelected ? 'ring-2 ring-indigo-400 ' : ''
+                  }${
+                    hasMistake
+                      ? 'bg-rose-950/60 border-rose-500/70'
+                      : isBusy
+                        ? 'bg-emerald-950/40 border-emerald-500/60'
+                        : isMaint
+                          ? 'bg-amber-950/40 border-amber-500/60'
+                          : 'bg-slate-900 border-slate-700 hover:border-sky-400'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-bold text-white px-2 py-0.5 rounded bg-slate-800 border border-slate-700">
+                      {code}
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded-full ${
+                        hasMistake
+                          ? 'bg-rose-500 text-white'
+                          : isBusy
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                            : isMaint
+                              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                              : 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                      }`}
+                    >
+                      {isBusy && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                      )}
+                      {hasMistake ? 'QC MISTAKE' : status}
+                    </span>
+                  </div>
+
+                  <div className="mt-2 text-xs font-semibold text-slate-100 truncate">
+                    {String(m.machine_name)}
+                  </div>
+                  <div className="text-[11px] text-slate-400 truncate">
+                    {String(m.line_zone ?? m.cluster_id ?? '')}
+                  </div>
+
+                  <div className="mt-2.5 pt-2 border-t border-slate-800/80 text-[10px] font-mono text-slate-400 flex items-center justify-between">
+                    {isBusy && m.in_operation_since ? (
+                      <span className="text-emerald-300">
+                        Running {formatElapsedSince(m.in_operation_since)}
+                      </span>
+                    ) : isMaint && m.down_since ? (
+                      <span className="text-amber-300">
+                        Down {formatElapsedSince(m.down_since)}
+                      </span>
+                    ) : (
+                      <span>Last PM: {formatShortTime(m.last_maintenance_at)}</span>
+                    )}
+                    <span>{String(m.total_run_hours ?? 0)}h</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Selected Asset Drawer */}
+          {selectedAsset && (
+            <div className="mx-4 mb-4 p-3.5 rounded-xl bg-slate-900 border border-indigo-500/40 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold text-white">
+                    {String(selectedAsset.machine_code)} —{' '}
+                    {String(selectedAsset.machine_name)}
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Last Maintenance: {formatShortTime(selectedAsset.last_maintenance_at)}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {selectedAsset.status === 'Operational' && (
+                    <button
+                      type="button"
+                      disabled={busyOp}
+                      onClick={() =>
+                        void handleTransition(
+                          machRef.cfg,
+                          selectedAsset,
+                          isClusters ? 'start_maint' : 'send_to_pm',
+                          `${String(selectedAsset.machine_code)} placed into Maintenance.`,
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-amber-600 hover:bg-amber-500 text-white"
+                    >
+                      <Wrench className="w-3 h-3" />
+                      Log Maintenance
+                    </button>
+                  )}
+                  {(selectedAsset.status === 'Maintenance' ||
+                    selectedAsset.status === 'Offline') && (
+                    <button
+                      type="button"
+                      disabled={busyOp}
+                      onClick={() =>
+                        void handleTransition(
+                          machRef.cfg,
+                          selectedAsset,
+                          isClusters ? 'finish_maint' : 'mark_operational',
+                          `${String(selectedAsset.machine_code)} marked Operational.`,
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-emerald-600 hover:bg-emerald-500 text-white"
+                    >
+                      <CheckCircle2 className="w-3 h-3" />
+                      Finish Maint
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-1 max-h-28 overflow-y-auto">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Timestamped Asset History
+                </div>
+                {selectedAssetLogs.length === 0 ? (
+                  <p className="text-[11px] text-slate-500">No historical events yet.</p>
+                ) : (
+                  selectedAssetLogs.slice(0, 4).map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="text-[11px] text-slate-300 flex items-center justify-between gap-2 bg-slate-950/60 px-2.5 py-1 rounded"
+                    >
+                      <span className="truncate">
+                        <strong className="text-indigo-300">{ev.eventType}</strong>:{' '}
+                        {ev.detail}
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                        {formatShortTime(ev.occurredAt)}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* ZONE 3 & 4: ACTIVE BATCHES + FINISHED GOODS + PAYMENTS */}
+        <div className="xl:col-span-4 space-y-5">
+          {/* Zone 3: Active Batches */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+            <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Factory className="w-4 h-4 text-indigo-600" />
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                  3. Active Batches &amp; Mistakes
+                </h3>
+              </div>
+              {batchRef.mod && (
+                <button
+                  type="button"
+                  onClick={() => onOpenModule(batchRef.mod!.id)}
+                  className="text-[11px] font-medium text-indigo-600 hover:underline"
+                >
+                  All Batches →
+                </button>
+              )}
+            </div>
+
+            <div className="p-3.5 space-y-2 max-h-56 overflow-y-auto">
+              {batches
+                .filter((b) => b.status !== 'Completed')
+                .map((b) => {
+                  const isHold = b.status === 'QC_Hold';
+                  const completeTr = isClusters
+                    ? 'complete_cluster_batch'
+                    : 'complete_batch';
+                  const holdTr = isClusters ? 'hold_qc' : 'flag_qc_hold';
+                  return (
+                    <div
+                      key={String(b.batch_id)}
+                      className={`p-2.5 rounded-xl border text-xs space-y-1.5 ${
+                        isHold
+                          ? 'bg-rose-50 border-rose-300'
+                          : 'bg-sky-50/50 border-sky-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-mono font-bold text-slate-900">
+                          {String(b.batch_id)} · {String(b.machine_code)}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                            isHold
+                              ? 'bg-rose-600 text-white'
+                              : 'bg-sky-600 text-white'
+                          }`}
+                        >
+                          {String(b.status)}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-600 flex items-center justify-between">
+                        <span>
+                          {String(b.material_sku)} ({String(b.qty_issued_kg)}kg →{' '}
+                          {String(b.good_output_pcs)} pcs)
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-500">
+                          <Clock className="w-2.5 h-2.5 inline mr-0.5" />
+                          {formatElapsedSince(b.started_at)}
+                        </span>
+                      </div>
+                      <div className="flex gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={busyOp}
+                          onClick={() =>
+                            void handleTransition(
+                              batchRef.cfg,
+                              b,
+                              completeTr,
+                              `Completed ${String(b.batch_id)}, freed ${String(
+                                b.machine_code,
+                              )} & added ${String(b.good_output_pcs)} pcs to Finished Goods.`,
+                            )
+                          }
+                          className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold"
+                        >
+                          Complete &amp; Stock FG
+                        </button>
+                        {!isHold && (
+                          <button
+                            type="button"
+                            disabled={busyOp}
+                            onClick={() =>
+                              void handleTransition(
+                                batchRef.cfg,
+                                b,
+                                holdTr,
+                                `Flagged ${String(b.batch_id)} for QC inspection.`,
+                              )
+                            }
+                            className="px-2 py-1 rounded bg-white hover:bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-semibold"
+                          >
+                            Flag QC
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              {batches.filter((b) => b.status !== 'Completed').length === 0 && (
+                <p className="text-xs text-slate-400 text-center py-4">
+                  No active batches running. Tap below to start one!
+                </p>
+              )}
+            </div>
+          </div>
+
+          {/* Zone 4: Finished Goods, Sales & Pending Payments */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+            <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <PackageCheck className="w-4 h-4 text-emerald-600" />
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                  4. Finished Goods &amp; Payments
+                </h3>
+              </div>
+              {salesRef.mod && (
+                <button
+                  type="button"
+                  onClick={() => onOpenModule(salesRef.mod!.id)}
+                  className="text-[11px] font-medium text-indigo-600 hover:underline"
+                >
+                  Sales →
+                </button>
+              )}
+            </div>
+
+            <div className="p-3.5 space-y-2.5 max-h-64 overflow-y-auto">
+              <div className="grid grid-cols-2 gap-2">
+                {finishedGoods.map((fg) => (
+                  <div
+                    key={String(fg.fg_sku)}
+                    className="p-2 rounded-lg bg-emerald-50/60 border border-emerald-200 text-[11px]"
+                  >
+                    <div className="font-mono font-bold text-emerald-900">
+                      {String(fg.fg_sku)} · {String(fg.available_pcs)} pcs
+                    </div>
+                    <div className="text-slate-700 truncate">
+                      {String(fg.item_name)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {salesOrders
+                .filter((s) => s.status === 'Draft' || s.payment_status !== 'Paid')
+                .map((s) => {
+                  const dispatchTr = isClusters
+                    ? 'dispatch_cl_order'
+                    : 'dispatch_order';
+                  return (
+                    <div
+                      key={String(s.order_id)}
+                      className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-mono font-semibold text-slate-800 truncate">
+                          {String(s.order_id)} · {String(s.customer_name)}
+                        </div>
+                        <div className="text-slate-500">
+                          {String(s.order_type)} · ₹
+                          {Number(s.order_total_inr ?? 0).toLocaleString('en-IN')} ·{' '}
+                          <span
+                            className={
+                              s.payment_status === 'Paid'
+                                ? 'text-emerald-700 font-semibold'
+                                : 'text-amber-700 font-semibold'
+                            }
+                          >
+                            {String(s.payment_status)}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex gap-1 shrink-0">
+                        {s.status === 'Draft' && (
+                          <button
+                            type="button"
+                            disabled={busyOp}
+                            onClick={() =>
+                              void handleTransition(
+                                salesRef.cfg,
+                                s,
+                                dispatchTr,
+                                `Dispatched ${String(s.order_id)} & deducted FG stock.`,
+                              )
+                            }
+                            className="px-2 py-1 rounded bg-indigo-600 text-white text-[10px] font-semibold"
+                          >
+                            Dispatch
+                          </button>
+                        )}
+                        {s.payment_status !== 'Paid' && (
+                          <button
+                            type="button"
+                            disabled={busyOp}
+                            onClick={() =>
+                              void handleMarkPaid(salesRef.cfg, s, String(s.order_id))
+                            }
+                            className="px-2 py-1 rounded bg-emerald-600 text-white text-[10px] font-semibold"
+                          >
+                            Paid
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+
+              {expenses
+                .filter((ex) => ex.payment_status === 'Unpaid')
+                .map((ex) => (
+                  <div
+                    key={String(ex.expense_id)}
+                    className="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200 text-[11px] flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-amber-950 truncate flex items-center gap-1">
+                        <Wallet className="w-3 h-3 text-amber-700 shrink-0" />
+                        {String(ex.category)}: {String(ex.description)}
+                      </div>
+                      <div className="text-amber-800 font-mono">
+                        ₹{Number(ex.amount_inr ?? 0).toLocaleString('en-IN')} · Unpaid
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busyOp}
+                      onClick={() =>
+                        void handleMarkPaid(expRef.cfg, ex, String(ex.expense_id))
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold shrink-0"
+                    >
+                      <CreditCard className="w-3 h-3" />
+                      Mark Paid
+                    </button>
+                  </div>
+                ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* DIRECT FRICTIONLESS ENTRY PANEL: GUIDED VISUAL TAP PAD + MULTI-LINE PAPER NOTEBOOK REGISTER */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+        <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            {entryTab === 'tap_pad' ? (
+              <Hand className="w-4 h-4 text-indigo-600" />
+            ) : (
+              <BookOpen className="w-4 h-4 text-indigo-600" />
+            )}
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">
+                Frictionless Direct Data Entry (Zero-Confusion Guided Mode)
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                Tap fixed machine/material names directly or transcribe a shift&apos;s
+                handwritten paper notes in one shot.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1 bg-slate-200/70 p-1 rounded-xl">
+            <button
+              type="button"
+              onClick={() => setEntryTab('tap_pad')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                entryTab === 'tap_pad'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Visual Tap Pad (Zero Typing)
+            </button>
+            <button
+              type="button"
+              onClick={() => setEntryTab('notebook')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                entryTab === 'notebook'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Multi-Line Notebook Register
+            </button>
+          </div>
+        </div>
+
+        {entryTab === 'tap_pad' ? (
+          <form onSubmit={handleTapSubmitBatch} className="p-5 space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+              {/* Step 1: Tap Fixed Machine */}
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold text-slate-700">
+                  1. Tap Ready Machine / Loom
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {readyMachines.length === 0 ? (
+                    <span className="text-xs text-amber-700">
+                      All machines are currently Busy or in Maintenance.
+                    </span>
+                  ) : (
+                    readyMachines.map((m) => {
+                      const code = String(m.machine_code);
+                      const active = tapMachine === code;
+                      return (
+                        <button
+                          key={code}
+                          type="button"
+                          onClick={() => setTapMachine(code)}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-all ${
+                            active
+                              ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                              : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-indigo-300'
+                          }`}
+                        >
+                          <span className="font-mono font-bold mr-1">{code}</span>
+                          <span className="opacity-80">
+                            {String(m.machine_name).split(' ')[0]}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              {/* Step 2: Tap Fixed Material */}
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold text-slate-700">
+                  2. Tap Fixed Raw Material
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {rawMaterials.map((rm) => {
+                    const sku = String(rm.sku_code);
+                    const active = tapMaterial === sku;
+                    return (
+                      <button
+                        key={sku}
+                        type="button"
+                        onClick={() => setTapMaterial(sku)}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-all ${
+                          active
+                            ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-indigo-300'
+                        }`}
+                      >
+                        <span className="font-mono font-bold mr-1">{sku}</span>
+                        <span>{String(rm.material_name).split(' ').slice(0, 2).join(' ')}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Step 3: Tap Target Finished Product */}
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold text-slate-700">
+                  3. Tap Finished Product
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {finishedGoods.map((fg) => {
+                    const sku = String(fg.fg_sku);
+                    const active = tapFg === sku;
+                    return (
+                      <button
+                        key={sku}
+                        type="button"
+                        onClick={() => setTapFg(sku)}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-all ${
+                          active
+                            ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-indigo-300'
+                        }`}
+                      >
+                        <span className="font-mono font-bold mr-1">{sku}</span>
+                        <span>{String(fg.item_name).split(' ').slice(0, 2).join(' ')}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-4">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-medium text-slate-600">Raw Qty (kg):</span>
+                  {[10, 25, 50].map((v) => (
+                    <button
+                      key={v}
+                      type="button"
+                      onClick={() => setTapQtyKg(v)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-mono border ${
+                        tapQtyKg === v
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-slate-50 text-slate-700 border-slate-200'
+                      }`}
+                    >
+                      {v}kg
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0.5"
+                    value={tapQtyKg}
+                    onChange={(e) => setTapQtyKg(Number(e.target.value))}
+                    className="w-20 px-2 py-1 text-xs border border-slate-300 rounded-lg font-mono"
+                  />
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-medium text-slate-600">Output (pcs):</span>
+                  {[25, 100, 2500].map((v) => (
+                    <button
+                      key={v}
+                      type="button"
+                      onClick={() => setTapOutputPcs(v)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-mono border ${
+                        tapOutputPcs === v
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-slate-50 text-slate-700 border-slate-200'
+                      }`}
+                    >
+                      {v}
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    min="1"
+                    value={tapOutputPcs}
+                    onChange={(e) => setTapOutputPcs(Number(e.target.value))}
+                    className="w-24 px-2 py-1 text-xs border border-slate-300 rounded-lg font-mono"
+                  />
+                </div>
+
+                {isClusters && (
+                  <input
+                    type="text"
+                    value={tapArtisan}
+                    onChange={(e) => setTapArtisan(e.target.value)}
+                    placeholder="Artisan / Team Name (optional)"
+                    className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                  />
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={busyOp || !tapMachine || !tapMaterial}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm disabled:opacity-40"
+              >
+                <Play className="w-3.5 h-3.5" />
+                Start Batch on {tapMachine || '...'}
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </form>
+        ) : (
+          <form onSubmit={handleNotebookBulkSubmit} className="p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-slate-600">
+                Guided fixed codes available:{' '}
+                <span className="font-mono text-indigo-700">
+                  {readyMachines.map((m) => String(m.machine_code)).join(', ') || 'None ready'}
+                </span>{' '}
+                · Materials:{' '}
+                <span className="font-mono text-emerald-700">
+                  {rawMaterials.map((r) => String(r.sku_code)).join(', ')}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setNotebookText(
+                    isClusters
+                      ? `LOOM-02 CRM-001 CFG-001 10kg 44pcs Satyamma Team\nPMB-01 CRM-003 CFG-003 15kg 40pcs Ramulu Brass`
+                      : `CH-01 RM-001 FG-001 40kg 3920pcs\nTR-04 RM-002 FG-002 35kg 3410pcs`,
+                  )
+                }
+                className="text-xs font-medium text-indigo-600 hover:text-indigo-700"
+              >
+                Insert Sample Handwritten Shift Notes
+              </button>
+            </div>
+            <textarea
+              rows={3}
+              value={notebookText}
+              onChange={(e) => setNotebookText(e.target.value)}
+              placeholder={
+                isClusters
+                  ? 'One paper line per entry: LOOM-02 CRM-001 CFG-001 10kg 44pcs Satyamma Team'
+                  : 'One paper line per entry: CH-01 RM-001 FG-001 40kg 3920pcs'
+              }
+              className="w-full p-3 rounded-xl bg-slate-50 border border-slate-300 font-mono text-xs focus:outline-none focus:border-indigo-500"
+            />
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={busyOp || !notebookText.trim()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-40"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                Parse &amp; Log All Paper Lines
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,3301 @@
+import { RecordData } from '../omd/evaluator';
+import { parseOmd } from '../omd/parser';
+import {
+  AssetHistoryEvent,
+  GovernanceRequest,
+  OmdModuleRecord,
+  StaticChangeRecord,
+} from '../omd/types';
+import { branchManager } from './branchManager';
+
+const nowMs = Date.now();
+const isoAgo = (minutes: number) => new Date(nowMs - minutes * 60_000).toISOString();
+const isoAhead = (minutes: number) => new Date(nowMs + minutes * 60_000).toISOString();
+
+// =========================================================================
+// WORKSPACE 1: APEX PRECISION FASTENERS (7 Connected Operational Modules)
+// =========================================================================
+
+export const DAILY_BATCH_LOG_OMD = `@meta {
+  title: "Daily Batch Log"
+  code: "BL"
+  icon: "Factory"
+  category: "Production"
+  schema_version: 4
+  description: "Time-stamped fastener batch logging with static spec snapshots, busy-machine lock & FG output sync"
+}
+
+@tenancy {
+  mode: "strict_wall"
+  tenant_field: "outlet_id"
+  parent_rollup_roles: ["admin", "owner"]
+}
+
+@database {
+  branch: "production_branch"
+  store: "batch_logs"
+  primary_key: "batch_id"
+  auto_id_format: "BTH-2026-{SEQ:4}"
+}
+
+@access {
+  roles: ["admin", "owner", "floor_supervisor"]
+  screen_view: ["admin", "owner", "floor_supervisor"]
+  can_create: ["admin", "owner", "floor_supervisor"]
+  can_edit: ["admin", "owner"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "batch_id" {
+    label: "Batch ID"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "outlet_id" {
+    label: "Plant / Outlet"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["OUTLET-A", "OUTLET-B"]
+    default: "OUTLET-A"
+    visible_to: ["admin", "owner"]
+    show_in_form: true
+    show_in_table: true
+  }
+  field "machine_code" {
+    label: "Machine Key"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "machine_name_snapshot" {
+    label: "Machine & Bay (Static)"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    placeholder: "Auto-filled from machine key"
+    show_in_form: true
+    show_in_table: false
+  }
+  field "material_sku" {
+    label: "Raw Material"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "fg_sku" {
+    label: "Target Finished Good"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "qty_issued_kg" {
+    label: "Raw Issued (kg)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 0.1
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "good_output_pcs" {
+    label: "Good Output (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 1
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "scrap_pct" {
+    label: "Scrap %"
+    db_type: "computed_float"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    formula: "((qty_issued_kg * 100 - good_output_pcs) / (qty_issued_kg * 100)) * 100"
+    precision: 2
+    alert_if: "> 5.0"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "unit_cost_inr" {
+    label: "Material Rate / kg (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "static"
+    default: 285
+    visible_to: ["admin", "owner"]
+    show_in_form: true
+    show_in_table: true
+  }
+  field "started_at" {
+    label: "Started At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "completed_at" {
+    label: "Completed At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "operator_notes" {
+    label: "Floor Notes"
+    db_type: "text"
+    ui_input: "text_box"
+    tier: "dynamic"
+    placeholder: "e.g., SS-304 M8x30 hex flange run"
+    suggest_from_history: true
+    show_in_form: true
+    show_in_table: false
+  }
+  field "status" {
+    label: "Batch Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Running", "QC_Hold", "Completed"]
+    default: "Running"
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@correlations {
+  link "machine_code" {
+    target_branch: "maintenance_branch"
+    target_store: "machines"
+    key_field: "machine_code"
+    display_field: "machine_name"
+    subtext_field: "line_zone"
+    filter: "status == 'Operational'"
+    auto_fill {
+      machine_name_snapshot: "machine_name"
+    }
+  }
+  link "material_sku" {
+    target_branch: "inventory_branch"
+    target_store: "raw_materials"
+    key_field: "sku_code"
+    display_field: "material_name"
+    subtext_field: "available_stock_kg"
+    filter: "available_stock_kg > 0"
+    auto_fill {
+      unit_cost_inr: "cost_per_kg_inr"
+    }
+  }
+  link "fg_sku" {
+    target_branch: "fg_branch"
+    target_store: "finished_goods"
+    key_field: "fg_sku"
+    display_field: "item_name"
+    subtext_field: "available_pcs"
+  }
+}
+
+@constraints {
+  rule "prevent_busy_machine" {
+    when: "lookup.machine_code.status != 'Operational'"
+    error_message: "Selected machine is Busy or in Maintenance. Complete its active batch first."
+  }
+  rule "prevent_stock_overdraw" {
+    when: "this.qty_issued_kg > lookup.material_sku.available_stock_kg"
+    error_message: "Cannot issue more raw material (kg) than available in inventory."
+  }
+}
+
+@workflow {
+  state_field: "status"
+  initial: "Running"
+  lock_editing_in: ["Completed"]
+  transition "flag_qc_hold" {
+    from: "Running"
+    to: "QC_Hold"
+    label: "Hold for QC"
+    allowed_roles: ["admin", "owner", "floor_supervisor"]
+  }
+  transition "release_qc_hold" {
+    from: "QC_Hold"
+    to: "Running"
+    label: "Resume Run"
+    allowed_roles: ["admin", "owner"]
+  }
+  transition "complete_batch" {
+    from: ["Running", "QC_Hold"]
+    to: "Completed"
+    label: "Complete & Stock FG"
+    allowed_roles: ["admin", "owner", "floor_supervisor"]
+  }
+}
+
+@governance {
+  tracked_fields: ["good_output_pcs", "qty_issued_kg", "unit_cost_inr"]
+  require_reason: true
+  approver_roles: ["admin", "owner"]
+}
+
+@sla_timers {
+  timer "qc_resolution_sla" {
+    start_when: "status == 'QC_Hold'"
+    stop_when: "status == 'Completed'"
+    max_duration: "2h"
+    escalate_to: "owner"
+  }
+}
+
+@automation {
+  trigger "deduct_raw_material" {
+    on: "record_created"
+    target_branch: "inventory_branch"
+    target_store: "raw_materials"
+    match_key: "sku_code == this.material_sku"
+    action: "decrement"
+    target_field: "available_stock_kg"
+    by_value: "this.qty_issued_kg"
+  }
+  trigger "log_machine_runtime" {
+    on: "record_created"
+    target_branch: "maintenance_branch"
+    target_store: "machines"
+    match_key: "machine_code == this.machine_code"
+    action: "increment"
+    target_field: "total_run_hours"
+    by_value: "2.5"
+  }
+  trigger "lock_machine_busy" {
+    on: "record_created"
+    when: "this.status == 'Running'"
+    target_branch: "maintenance_branch"
+    target_store: "machines"
+    match_key: "machine_code == this.machine_code"
+    action: "set"
+    target_field: "status"
+    by_value: "'Busy'"
+  }
+  trigger "release_machine_idle" {
+    on: "state_changed"
+    when: "this.status == 'Completed'"
+    target_branch: "maintenance_branch"
+    target_store: "machines"
+    match_key: "machine_code == this.machine_code"
+    action: "set"
+    target_field: "status"
+    by_value: "'Operational'"
+  }
+  trigger "credit_finished_goods" {
+    on: "state_changed"
+    when: "this.status == 'Completed'"
+    target_branch: "fg_branch"
+    target_store: "finished_goods"
+    match_key: "fg_sku == this.fg_sku"
+    action: "increment"
+    target_field: "available_pcs"
+    by_value: "this.good_output_pcs"
+  }
+  rule "auto_qc_hold" {
+    on: "before_save"
+    when: "this.scrap_pct > 5.0"
+    set_field: "status"
+    to_value: "QC_Hold"
+  }
+}
+
+@views {
+  kpi "Good Output" {
+    aggregate: "SUM(good_output_pcs)"
+    unit: "pcs"
+  }
+  kpi "Average Scrap Rate" {
+    aggregate: "AVG(scrap_pct)"
+    unit: "%"
+  }
+  kpi "Batches in QC Hold" {
+    aggregate: "COUNT(batch_id)"
+    filter: "status == 'QC_Hold'"
+  }
+  default_sort: "batch_id desc"
+  exports: ["csv", "json", "tally_xml"]
+}`;
+
+export const MACHINES_OMD = `@meta {
+  title: "Machines & Asset Ledger"
+  code: "MC"
+  icon: "Cpu"
+  category: "Assets & Maintenance"
+  schema_version: 4
+  description: "Static asset specs vs dynamic runtime/maintenance timestamps with full diagnostic asset logs"
+}
+
+@database {
+  branch: "maintenance_branch"
+  store: "machines"
+  primary_key: "machine_uid"
+  auto_id_format: "MCH-INT-{SEQ:4}"
+  secondary_keys: ["machine_code", "asset_serial_no"]
+}
+
+@access {
+  roles: ["admin", "owner", "floor_supervisor"]
+  screen_view: ["admin", "owner", "floor_supervisor"]
+  can_create: ["admin", "owner"]
+  can_edit: ["admin", "owner", "floor_supervisor"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "machine_uid" {
+    label: "System PK"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "static"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "machine_code" {
+    label: "Machine Key (SK)"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    placeholder: "e.g., CH-01"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "asset_serial_no" {
+    label: "OEM Serial No (SK)"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    required: true
+    show_in_form: true
+    show_in_table: false
+  }
+  field "machine_name" {
+    label: "Machine Name"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "line_zone" {
+    label: "Bay / Place"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["Bay_A_Forming", "Bay_B_Threading", "Bay_C_Finishing", "Bay_D_Heat_Treat"]
+    default: "Bay_A_Forming"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "hourly_power_cost_inr" {
+    label: "Power Cost / Hr (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "static"
+    default: 320
+    visible_to: ["admin", "owner"]
+    show_in_form: true
+    show_in_table: true
+  }
+  field "status" {
+    label: "Current State"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Operational", "Busy", "Maintenance", "Offline"]
+    default: "Operational"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "in_operation_since" {
+    label: "In Operation Since"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "down_since" {
+    label: "Down / Maint Since"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "last_maintenance_at" {
+    label: "Last Maintenance"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "last_batch_summary" {
+    label: "Last / Active Run"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "total_run_hours" {
+    label: "Total Run Hrs"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 0
+    default: 0
+    alert_if: "> 1500"
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@workflow {
+  state_field: "status"
+  initial: "Operational"
+  lock_editing_in: ["Busy"]
+  transition "send_to_pm" {
+    from: ["Operational", "Offline"]
+    to: "Maintenance"
+    label: "Start Maintenance"
+    allowed_roles: ["admin", "owner", "floor_supervisor"]
+  }
+  transition "mark_operational" {
+    from: ["Maintenance", "Offline", "Busy"]
+    to: "Operational"
+    label: "Finish Maint / Ready"
+    allowed_roles: ["admin", "owner", "floor_supervisor"]
+  }
+}
+
+@views {
+  kpi "Operational Ready" {
+    aggregate: "COUNT(machine_uid)"
+    filter: "status == 'Operational'"
+  }
+  kpi "Busy (Active Run)" {
+    aggregate: "COUNT(machine_uid)"
+    filter: "status == 'Busy'"
+  }
+  kpi "In Maintenance" {
+    aggregate: "COUNT(machine_uid)"
+    filter: "status == 'Maintenance'"
+  }
+  default_sort: "machine_code asc"
+  exports: ["csv", "json"]
+}`;
+
+export const RAW_MATERIALS_OMD = `@meta {
+  title: "Raw Materials"
+  code: "RM"
+  icon: "Boxes"
+  category: "Inventory"
+  schema_version: 3
+  description: "Static supplier/cost master specs (with old-record change history) + dynamic stock levels"
+}
+
+@database {
+  branch: "inventory_branch"
+  store: "raw_materials"
+  primary_key: "sku_code"
+  auto_id_format: "RM-{SEQ:3}"
+}
+
+@access {
+  roles: ["admin", "owner"]
+  screen_view: ["admin", "owner"]
+  can_create: ["admin", "owner"]
+  can_edit: ["admin", "owner"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "sku_code" {
+    label: "SKU Code"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "static"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "material_name" {
+    label: "Material Name"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    suggest_from_history: true
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "alloy_grade" {
+    label: "Alloy / Grade"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["SS-304", "SS-316L", "EN-8", "EN-19", "Brass-C360"]
+    default: "SS-304"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "supplier_name" {
+    label: "Primary Supplier"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    suggest_from_history: true
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "cost_per_kg_inr" {
+    label: "Cost / kg (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "static"
+    default: 245
+    visible_to: ["admin", "owner"]
+    show_in_form: true
+    show_in_table: true
+  }
+  field "available_stock_kg" {
+    label: "Available Stock (kg)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 0
+    required: true
+    alert_if: "< 150"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "reorder_level_kg" {
+    label: "Reorder Threshold (kg)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    min: 10
+    default: 150
+    show_in_form: true
+    show_in_table: true
+  }
+  field "stock_value_inr" {
+    label: "Stock Valuation (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    formula: "available_stock_kg * cost_per_kg_inr"
+    precision: 2
+    visible_to: ["admin", "owner"]
+    show_in_form: true
+    show_in_table: true
+  }
+  field "stock_status" {
+    label: "Stock Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["In_Stock", "Low_Stock", "Out_of_Stock"]
+    default: "In_Stock"
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@automation {
+  rule "auto_low_stock" {
+    on: "before_save"
+    when: "this.available_stock_kg > 0 && this.available_stock_kg <= 150"
+    set_field: "stock_status"
+    to_value: "Low_Stock"
+  }
+  rule "auto_out_of_stock" {
+    on: "before_save"
+    when: "this.available_stock_kg <= 0"
+    set_field: "stock_status"
+    to_value: "Out_of_Stock"
+  }
+  rule "auto_in_stock" {
+    on: "before_save"
+    when: "this.available_stock_kg > 150"
+    set_field: "stock_status"
+    to_value: "In_Stock"
+  }
+}
+
+@views {
+  kpi "Total Raw Steel Stock" {
+    aggregate: "SUM(available_stock_kg)"
+    unit: "kg"
+  }
+  kpi "Active SKUs" {
+    aggregate: "COUNT(sku_code)"
+    filter: "available_stock_kg > 0"
+  }
+  kpi "Low Stock Alerts" {
+    aggregate: "COUNT(sku_code)"
+    filter: "stock_status == 'Low_Stock'"
+  }
+  default_sort: "sku_code asc"
+  exports: ["csv", "json", "tally_xml"]
+}`;
+
+export const PURCHASE_ORDERS_OMD = `@meta {
+  title: "Purchase Orders (PO)"
+  code: "PO"
+  icon: "Truck"
+  category: "Procurement"
+  schema_version: 1
+  description: "Raw material PO tracking with delivery delay alerts, payment timestamps & auto-restock"
+}
+
+@database {
+  branch: "po_branch"
+  store: "purchase_orders"
+  primary_key: "po_id"
+  auto_id_format: "PO-2026-{SEQ:4}"
+}
+
+@access {
+  roles: ["admin", "owner", "floor_supervisor"]
+  screen_view: ["admin", "owner", "floor_supervisor"]
+  can_create: ["admin", "owner", "floor_supervisor"]
+  can_edit: ["admin", "owner"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "po_id" {
+    label: "PO Number"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "material_sku" {
+    label: "Raw Material SKU"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "supplier_name" {
+    label: "Supplier (Auto-Fill)"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "ordered_qty_kg" {
+    label: "Ordered Qty (kg)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 1
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "po_rate_inr" {
+    label: "PO Rate / kg (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "static"
+    visible_to: ["admin", "owner"]
+    show_in_form: true
+    show_in_table: true
+  }
+  field "po_total_inr" {
+    label: "PO Value (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    formula: "ordered_qty_kg * po_rate_inr"
+    precision: 2
+    visible_to: ["admin", "owner"]
+    show_in_form: true
+    show_in_table: true
+  }
+  field "expected_delivery_at" {
+    label: "Expected Delivery"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "received_at" {
+    label: "Received At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "po_status" {
+    label: "Delivery Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Ordered", "In_Transit", "Delayed", "Received"]
+    default: "Ordered"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "payment_status" {
+    label: "Payment Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Unpaid", "Partial", "Paid"]
+    default: "Unpaid"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "paid_at" {
+    label: "Paid Timestamp"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+}
+
+@correlations {
+  link "material_sku" {
+    target_branch: "inventory_branch"
+    target_store: "raw_materials"
+    key_field: "sku_code"
+    display_field: "material_name"
+    subtext_field: "supplier_name"
+    auto_fill {
+      supplier_name: "supplier_name"
+      po_rate_inr: "cost_per_kg_inr"
+    }
+  }
+}
+
+@workflow {
+  state_field: "po_status"
+  initial: "Ordered"
+  lock_editing_in: ["Received"]
+  transition "mark_delayed" {
+    from: ["Ordered", "In_Transit"]
+    to: "Delayed"
+    label: "Flag Delay"
+    allowed_roles: ["admin", "owner", "floor_supervisor"]
+  }
+  transition "receive_po" {
+    from: ["Ordered", "In_Transit", "Delayed"]
+    to: "Received"
+    label: "Receive & Restock"
+    allowed_roles: ["admin", "owner", "floor_supervisor"]
+  }
+}
+
+@automation {
+  trigger "restock_raw_material" {
+    on: "state_changed"
+    when: "this.po_status == 'Received'"
+    target_branch: "inventory_branch"
+    target_store: "raw_materials"
+    match_key: "sku_code == this.material_sku"
+    action: "increment"
+    target_field: "available_stock_kg"
+    by_value: "this.ordered_qty_kg"
+  }
+}
+
+@views {
+  kpi "Open / Delayed POs" {
+    aggregate: "COUNT(po_id)"
+    filter: "po_status != 'Received'"
+  }
+  kpi "Unpaid PO Value" {
+    aggregate: "SUM(po_total_inr)"
+    unit: "₹"
+    filter: "payment_status != 'Paid'"
+  }
+  kpi "Delayed Deliveries" {
+    aggregate: "COUNT(po_id)"
+    filter: "po_status == 'Delayed'"
+  }
+  default_sort: "po_id desc"
+  exports: ["csv", "json", "tally_xml"]
+}`;
+
+export const FINISHED_GOODS_OMD = `@meta {
+  title: "Finished Goods Stock"
+  code: "FG"
+  icon: "PackageCheck"
+  category: "Inventory"
+  schema_version: 1
+  description: "Finished fastener inventory credited by batch completion and debited by sales dispatches"
+}
+
+@database {
+  branch: "fg_branch"
+  store: "finished_goods"
+  primary_key: "fg_sku"
+  auto_id_format: "FG-{SEQ:3}"
+}
+
+@access {
+  roles: ["admin", "owner", "floor_supervisor", "outlet_manager"]
+  screen_view: ["admin", "owner", "floor_supervisor", "outlet_manager"]
+  can_create: ["admin", "owner"]
+  can_edit: ["admin", "owner"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "fg_sku" {
+    label: "FG SKU"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "static"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "item_name" {
+    label: "Finished Product"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "warehouse_bin" {
+    label: "Warehouse Bin"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    default: "RACK-A1"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "unit_selling_price_inr" {
+    label: "Selling Price / pc (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "static"
+    default: 6.5
+    show_in_form: true
+    show_in_table: true
+  }
+  field "available_pcs" {
+    label: "Ready Stock (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 0
+    default: 0
+    alert_if: "< 1000"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "fg_valuation_inr" {
+    label: "Stock Value (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    formula: "available_pcs * unit_selling_price_inr"
+    precision: 2
+    visible_to: ["admin", "owner"]
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@views {
+  kpi "Total Ready Stock" {
+    aggregate: "SUM(available_pcs)"
+    unit: "pcs"
+  }
+  kpi "Total FG Value" {
+    aggregate: "SUM(fg_valuation_inr)"
+    unit: "₹"
+  }
+  default_sort: "fg_sku asc"
+  exports: ["csv", "json"]
+}`;
+
+export const OUTLET_SALES_OMD = `@meta {
+  title: "Outlet & Bulk Sales"
+  code: "SL"
+  icon: "ShoppingBag"
+  category: "Sales & CA"
+  schema_version: 2
+  description: "Outlet & bulk orders with strict tenant isolation, FG auto-deduction, payment timestamps & Tally XML"
+}
+
+@tenancy {
+  mode: "strict_wall"
+  tenant_field: "outlet_id"
+  parent_rollup_roles: ["admin", "owner"]
+}
+
+@database {
+  branch: "sales_branch"
+  store: "outlet_orders"
+  primary_key: "order_id"
+  auto_id_format: "INV-2026-{SEQ:4}"
+}
+
+@access {
+  roles: ["admin", "owner", "outlet_manager"]
+  screen_view: ["admin", "owner", "outlet_manager"]
+  can_create: ["admin", "owner", "outlet_manager"]
+  can_edit: ["admin", "owner", "outlet_manager"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "order_id" {
+    label: "Invoice ID"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "outlet_id" {
+    label: "Outlet"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["OUTLET-A", "OUTLET-B"]
+    default: "OUTLET-A"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "order_type" {
+    label: "Channel"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Outlet_Sale", "Bulk_Order"]
+    default: "Outlet_Sale"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "fg_sku" {
+    label: "Finished Good SKU"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "customer_name" {
+    label: "Customer / Buyer"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    suggest_from_history: true
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "qty_pcs" {
+    label: "Qty (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 1
+    default: 500
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "unit_price_inr" {
+    label: "Price / pc (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "static"
+    default: 6.5
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "order_total_inr" {
+    label: "Order Total (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    formula: "qty_pcs * unit_price_inr"
+    precision: 2
+    show_in_form: true
+    show_in_table: true
+  }
+  field "payment_status" {
+    label: "Payment Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Unpaid", "Partial", "Paid"]
+    default: "Unpaid"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "paid_at" {
+    label: "Paid At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "status" {
+    label: "Dispatch Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Draft", "Dispatched", "Invoiced"]
+    default: "Draft"
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@correlations {
+  link "fg_sku" {
+    target_branch: "fg_branch"
+    target_store: "finished_goods"
+    key_field: "fg_sku"
+    display_field: "item_name"
+    subtext_field: "available_pcs"
+    filter: "available_pcs > 0"
+    auto_fill {
+      unit_price_inr: "unit_selling_price_inr"
+    }
+  }
+}
+
+@constraints {
+  rule "prevent_fg_overdraw" {
+    when: "this.qty_pcs > lookup.fg_sku.available_pcs"
+    error_message: "Insufficient finished goods stock for this order."
+  }
+}
+
+@workflow {
+  state_field: "status"
+  initial: "Draft"
+  lock_editing_in: ["Invoiced"]
+  transition "dispatch_order" {
+    from: "Draft"
+    to: "Dispatched"
+    label: "Dispatch & Deduct FG"
+    allowed_roles: ["admin", "owner", "outlet_manager"]
+  }
+  transition "finalize_invoice" {
+    from: ["Draft", "Dispatched"]
+    to: "Invoiced"
+    label: "Lock Invoice (CA)"
+    allowed_roles: ["admin", "owner"]
+  }
+}
+
+@automation {
+  trigger "deduct_fg_on_dispatch" {
+    on: "state_changed"
+    when: "this.status == 'Dispatched'"
+    target_branch: "fg_branch"
+    target_store: "finished_goods"
+    match_key: "fg_sku == this.fg_sku"
+    action: "decrement"
+    target_field: "available_pcs"
+    by_value: "this.qty_pcs"
+  }
+}
+
+@governance {
+  tracked_fields: ["unit_price_inr", "customer_name", "qty_pcs"]
+  require_reason: true
+  approver_roles: ["admin", "owner"]
+}
+
+@views {
+  kpi "Total Sales Revenue" {
+    aggregate: "SUM(order_total_inr)"
+    unit: "₹"
+  }
+  kpi "Unpaid Receivables" {
+    aggregate: "SUM(order_total_inr)"
+    unit: "₹"
+    filter: "payment_status != 'Paid'"
+  }
+  kpi "Bulk Orders" {
+    aggregate: "COUNT(order_id)"
+    filter: "order_type == 'Bulk_Order'"
+  }
+  default_sort: "order_id desc"
+  exports: ["csv", "json", "tally_xml"]
+}`;
+
+export const EXPENSES_OMD = `@meta {
+  title: "Operating Expenses"
+  code: "EX"
+  icon: "Wallet"
+  category: "Finance"
+  schema_version: 1
+  description: "Electricity bills, maintenance costs, rent & wages with payment status and paid timestamps"
+}
+
+@tenancy {
+  mode: "strict_wall"
+  tenant_field: "outlet_id"
+  parent_rollup_roles: ["admin", "owner"]
+}
+
+@database {
+  branch: "expense_branch"
+  store: "expenses"
+  primary_key: "expense_id"
+  auto_id_format: "EXP-2026-{SEQ:4}"
+}
+
+@access {
+  roles: ["admin", "owner", "outlet_manager"]
+  screen_view: ["admin", "owner", "outlet_manager"]
+  can_create: ["admin", "owner", "outlet_manager"]
+  can_edit: ["admin", "owner"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "expense_id" {
+    label: "Expense ID"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "outlet_id" {
+    label: "Outlet / Plant"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["OUTLET-A", "OUTLET-B"]
+    default: "OUTLET-A"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "category" {
+    label: "Expense Type"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "static"
+    options: ["Electricity_Bill", "Maintenance_Cost", "Workshop_Rent", "Wages"]
+    default: "Electricity_Bill"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "description" {
+    label: "Details"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    suggest_from_history: true
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "amount_inr" {
+    label: "Amount (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "dynamic"
+    min: 1
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "payment_status" {
+    label: "Payment Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Unpaid", "Paid"]
+    default: "Unpaid"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "paid_at" {
+    label: "Paid At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+}
+
+@views {
+  kpi "Total Expenses" {
+    aggregate: "SUM(amount_inr)"
+    unit: "₹"
+  }
+  kpi "Unpaid Bills" {
+    aggregate: "SUM(amount_inr)"
+    unit: "₹"
+    filter: "payment_status == 'Unpaid'"
+  }
+  default_sort: "expense_id desc"
+  exports: ["csv", "json", "tally_xml"]
+}`;
+
+// =========================================================================
+// WORKSPACE 2: ni-msme ARTISAN CLUSTERS (Mothkur Handloom + Pembarthy Metalware)
+// =========================================================================
+
+export const CL_BATCH_LOG_OMD = `@meta {
+  title: "Cluster Production Log"
+  code: "BL"
+  icon: "Factory"
+  category: "Production"
+  schema_version: 1
+  description: "Production batches for Mothkur Handloom & Pembarthy Metalware with strict cluster isolation"
+}
+
+@tenancy {
+  mode: "strict_wall"
+  tenant_field: "cluster_id"
+  parent_rollup_roles: ["admin"]
+}
+
+@database {
+  branch: "cl_production_branch"
+  store: "batch_logs"
+  primary_key: "batch_id"
+  auto_id_format: "CLB-2026-{SEQ:4}"
+}
+
+@access {
+  roles: ["admin", "cluster_lead"]
+  screen_view: ["admin", "cluster_lead"]
+  can_create: ["admin", "cluster_lead"]
+  can_edit: ["admin", "cluster_lead"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "batch_id" {
+    label: "Batch ID"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "cluster_id" {
+    label: "Cluster"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["MOTHKUR_HANDLOOM", "PEMBARTHY_METALWARE"]
+    default: "MOTHKUR_HANDLOOM"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "machine_code" {
+    label: "Loom / Machine Key"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "material_sku" {
+    label: "Thread / Dye / Metal"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "fg_sku" {
+    label: "Finished Product"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "artisan_name" {
+    label: "Artisan / Weaver"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    suggest_from_history: true
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "qty_issued_kg" {
+    label: "Material Used (kg)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 0.5
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "good_output_pcs" {
+    label: "Good Pieces Made"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 1
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "scrap_pct" {
+    label: "Defect / Waste %"
+    db_type: "computed_float"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    formula: "((qty_issued_kg * 5 - good_output_pcs) / (qty_issued_kg * 5)) * 100"
+    precision: 2
+    alert_if: "> 10.0"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "started_at" {
+    label: "Started At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "status" {
+    label: "Batch Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Running", "QC_Hold", "Completed"]
+    default: "Running"
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@correlations {
+  link "machine_code" {
+    target_branch: "cl_maintenance_branch"
+    target_store: "machines"
+    key_field: "machine_code"
+    display_field: "machine_name"
+    subtext_field: "cluster_id"
+    filter: "status == 'Operational'"
+  }
+  link "material_sku" {
+    target_branch: "cl_inventory_branch"
+    target_store: "raw_materials"
+    key_field: "sku_code"
+    display_field: "material_name"
+    subtext_field: "available_stock_kg"
+    filter: "available_stock_kg > 0"
+  }
+  link "fg_sku" {
+    target_branch: "cl_fg_branch"
+    target_store: "finished_goods"
+    key_field: "fg_sku"
+    display_field: "item_name"
+    subtext_field: "available_pcs"
+  }
+}
+
+@constraints {
+  rule "prevent_busy_loom_or_machine" {
+    when: "lookup.machine_code.status != 'Operational'"
+    error_message: "This Loom / Machine is currently Busy or under Maintenance."
+  }
+  rule "prevent_material_overdraw" {
+    when: "this.qty_issued_kg > lookup.material_sku.available_stock_kg"
+    error_message: "Not enough thread/dye/metal stock in cluster inventory."
+  }
+}
+
+@workflow {
+  state_field: "status"
+  initial: "Running"
+  lock_editing_in: ["Completed"]
+  transition "hold_qc" {
+    from: "Running"
+    to: "QC_Hold"
+    label: "Flag Defect"
+    allowed_roles: ["admin", "cluster_lead"]
+  }
+  transition "complete_cluster_batch" {
+    from: ["Running", "QC_Hold"]
+    to: "Completed"
+    label: "Complete & Send to Outlet Stock"
+    allowed_roles: ["admin", "cluster_lead"]
+  }
+}
+
+@automation {
+  trigger "deduct_cluster_material" {
+    on: "record_created"
+    target_branch: "cl_inventory_branch"
+    target_store: "raw_materials"
+    match_key: "sku_code == this.material_sku"
+    action: "decrement"
+    target_field: "available_stock_kg"
+    by_value: "this.qty_issued_kg"
+  }
+  trigger "lock_cluster_machine" {
+    on: "record_created"
+    when: "this.status == 'Running'"
+    target_branch: "cl_maintenance_branch"
+    target_store: "machines"
+    match_key: "machine_code == this.machine_code"
+    action: "set"
+    target_field: "status"
+    by_value: "'Busy'"
+  }
+  trigger "free_cluster_machine" {
+    on: "state_changed"
+    when: "this.status == 'Completed'"
+    target_branch: "cl_maintenance_branch"
+    target_store: "machines"
+    match_key: "machine_code == this.machine_code"
+    action: "set"
+    target_field: "status"
+    by_value: "'Operational'"
+  }
+  trigger "credit_cluster_fg" {
+    on: "state_changed"
+    when: "this.status == 'Completed'"
+    target_branch: "cl_fg_branch"
+    target_store: "finished_goods"
+    match_key: "fg_sku == this.fg_sku"
+    action: "increment"
+    target_field: "available_pcs"
+    by_value: "this.good_output_pcs"
+  }
+}
+
+@views {
+  kpi "Total Good Pieces" {
+    aggregate: "SUM(good_output_pcs)"
+    unit: "pcs"
+  }
+  kpi "Active Batches" {
+    aggregate: "COUNT(batch_id)"
+    filter: "status == 'Running'"
+  }
+  kpi "QC / Defect Holds" {
+    aggregate: "COUNT(batch_id)"
+    filter: "status == 'QC_Hold'"
+  }
+  default_sort: "batch_id desc"
+  exports: ["csv", "json", "tally_xml"]
+}`;
+
+export const CL_MACHINES_OMD = `@meta {
+  title: "Cluster Looms & Machines"
+  code: "MC"
+  icon: "Cpu"
+  category: "Assets"
+  schema_version: 1
+  description: "Mothkur Handlooms & Pembarthy Metalware machines with maintenance & runtime timestamps"
+}
+
+@tenancy {
+  mode: "strict_wall"
+  tenant_field: "cluster_id"
+  parent_rollup_roles: ["admin"]
+}
+
+@database {
+  branch: "cl_maintenance_branch"
+  store: "machines"
+  primary_key: "machine_uid"
+  auto_id_format: "CLA-{SEQ:4}"
+  secondary_keys: ["machine_code"]
+}
+
+@access {
+  roles: ["admin", "cluster_lead"]
+  screen_view: ["admin", "cluster_lead"]
+  can_create: ["admin"]
+  can_edit: ["admin", "cluster_lead"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "machine_uid" {
+    label: "System PK"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "static"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "cluster_id" {
+    label: "Cluster"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["MOTHKUR_HANDLOOM", "PEMBARTHY_METALWARE"]
+    default: "MOTHKUR_HANDLOOM"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "machine_code" {
+    label: "Asset Key (SK)"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "machine_name" {
+    label: "Asset Name"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "line_zone" {
+    label: "Shed / Workshop"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "status" {
+    label: "Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Operational", "Busy", "Maintenance", "Offline"]
+    default: "Operational"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "in_operation_since" {
+    label: "Running Since"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "down_since" {
+    label: "Down Since"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "last_maintenance_at" {
+    label: "Last Maintenance"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "total_run_hours" {
+    label: "Run Hours"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    default: 0
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@workflow {
+  state_field: "status"
+  initial: "Operational"
+  lock_editing_in: ["Busy"]
+  transition "start_maint" {
+    from: ["Operational", "Offline"]
+    to: "Maintenance"
+    label: "Log Maintenance"
+    allowed_roles: ["admin", "cluster_lead"]
+  }
+  transition "finish_maint" {
+    from: ["Maintenance", "Offline", "Busy"]
+    to: "Operational"
+    label: "Mark Working"
+    allowed_roles: ["admin", "cluster_lead"]
+  }
+}
+
+@views {
+  kpi "Working Assets" {
+    aggregate: "COUNT(machine_uid)"
+    filter: "status == 'Operational'"
+  }
+  kpi "Currently Busy" {
+    aggregate: "COUNT(machine_uid)"
+    filter: "status == 'Busy'"
+  }
+  kpi "Under Maintenance" {
+    aggregate: "COUNT(machine_uid)"
+    filter: "status == 'Maintenance'"
+  }
+  default_sort: "machine_code asc"
+  exports: ["csv", "json"]
+}`;
+
+export const CL_RAW_MATERIALS_OMD = `@meta {
+  title: "Threads, Dyes & Metals"
+  code: "RM"
+  icon: "Boxes"
+  category: "Inventory"
+  schema_version: 1
+  description: "Cluster raw materials with static supplier/cost history & strict cluster isolation"
+}
+
+@tenancy {
+  mode: "strict_wall"
+  tenant_field: "cluster_id"
+  parent_rollup_roles: ["admin"]
+}
+
+@database {
+  branch: "cl_inventory_branch"
+  store: "raw_materials"
+  primary_key: "sku_code"
+  auto_id_format: "CRM-{SEQ:3}"
+}
+
+@access {
+  roles: ["admin", "cluster_lead"]
+  screen_view: ["admin", "cluster_lead"]
+  can_create: ["admin", "cluster_lead"]
+  can_edit: ["admin", "cluster_lead"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "sku_code" {
+    label: "SKU"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "static"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "cluster_id" {
+    label: "Cluster"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["MOTHKUR_HANDLOOM", "PEMBARTHY_METALWARE"]
+    default: "MOTHKUR_HANDLOOM"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "material_name" {
+    label: "Material Name"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "supplier_name" {
+    label: "Supplier"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "cost_per_kg_inr" {
+    label: "Rate / kg (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "static"
+    default: 420
+    show_in_form: true
+    show_in_table: true
+  }
+  field "available_stock_kg" {
+    label: "Stock (kg)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 0
+    alert_if: "< 40"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "stock_status" {
+    label: "Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["In_Stock", "Low_Stock", "Out_of_Stock"]
+    default: "In_Stock"
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@automation {
+  rule "cl_low_stock" {
+    on: "before_save"
+    when: "this.available_stock_kg > 0 && this.available_stock_kg <= 40"
+    set_field: "stock_status"
+    to_value: "Low_Stock"
+  }
+  rule "cl_in_stock" {
+    on: "before_save"
+    when: "this.available_stock_kg > 40"
+    set_field: "stock_status"
+    to_value: "In_Stock"
+  }
+}
+
+@views {
+  kpi "Total Stock" {
+    aggregate: "SUM(available_stock_kg)"
+    unit: "kg"
+  }
+  kpi "Low Stock Warnings" {
+    aggregate: "COUNT(sku_code)"
+    filter: "stock_status == 'Low_Stock'"
+  }
+  default_sort: "sku_code asc"
+  exports: ["csv", "json"]
+}`;
+
+export const CL_PURCHASE_ORDERS_OMD = `@meta {
+  title: "Cluster Material POs"
+  code: "PO"
+  icon: "Truck"
+  category: "Procurement"
+  schema_version: 1
+  description: "Track thread, dye & brass purchase orders with delivery delays & payment status"
+}
+
+@tenancy {
+  mode: "strict_wall"
+  tenant_field: "cluster_id"
+  parent_rollup_roles: ["admin"]
+}
+
+@database {
+  branch: "cl_po_branch"
+  store: "purchase_orders"
+  primary_key: "po_id"
+  auto_id_format: "CPO-2026-{SEQ:4}"
+}
+
+@access {
+  roles: ["admin", "cluster_lead"]
+  screen_view: ["admin", "cluster_lead"]
+  can_create: ["admin", "cluster_lead"]
+  can_edit: ["admin", "cluster_lead"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "po_id" {
+    label: "PO ID"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "cluster_id" {
+    label: "Cluster"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["MOTHKUR_HANDLOOM", "PEMBARTHY_METALWARE"]
+    default: "MOTHKUR_HANDLOOM"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "material_sku" {
+    label: "Material SKU"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "supplier_name" {
+    label: "Supplier"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "ordered_qty_kg" {
+    label: "Qty (kg)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 1
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "po_rate_inr" {
+    label: "Rate / kg (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "static"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "po_total_inr" {
+    label: "Total (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    formula: "ordered_qty_kg * po_rate_inr"
+    precision: 2
+    show_in_form: true
+    show_in_table: true
+  }
+  field "expected_delivery_at" {
+    label: "Expected Delivery"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "po_status" {
+    label: "PO Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Ordered", "Delayed", "Received"]
+    default: "Ordered"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "payment_status" {
+    label: "Payment"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Unpaid", "Paid"]
+    default: "Unpaid"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "paid_at" {
+    label: "Paid At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+}
+
+@correlations {
+  link "material_sku" {
+    target_branch: "cl_inventory_branch"
+    target_store: "raw_materials"
+    key_field: "sku_code"
+    display_field: "material_name"
+    subtext_field: "available_stock_kg"
+    auto_fill {
+      supplier_name: "supplier_name"
+      po_rate_inr: "cost_per_kg_inr"
+    }
+  }
+}
+
+@workflow {
+  state_field: "po_status"
+  initial: "Ordered"
+  lock_editing_in: ["Received"]
+  transition "receive_cl_po" {
+    from: ["Ordered", "Delayed"]
+    to: "Received"
+    label: "Receive & Add Stock"
+    allowed_roles: ["admin", "cluster_lead"]
+  }
+}
+
+@automation {
+  trigger "restock_cl_material" {
+    on: "state_changed"
+    when: "this.po_status == 'Received'"
+    target_branch: "cl_inventory_branch"
+    target_store: "raw_materials"
+    match_key: "sku_code == this.material_sku"
+    action: "increment"
+    target_field: "available_stock_kg"
+    by_value: "this.ordered_qty_kg"
+  }
+}
+
+@views {
+  kpi "Open POs" {
+    aggregate: "COUNT(po_id)"
+    filter: "po_status != 'Received'"
+  }
+  kpi "Unpaid POs" {
+    aggregate: "SUM(po_total_inr)"
+    unit: "₹"
+    filter: "payment_status == 'Unpaid'"
+  }
+  default_sort: "po_id desc"
+  exports: ["csv", "json", "tally_xml"]
+}`;
+
+export const CL_FINISHED_GOODS_OMD = `@meta {
+  title: "Cluster Finished Goods"
+  code: "FG"
+  icon: "PackageCheck"
+  category: "Inventory"
+  schema_version: 1
+  description: "Handloom sarees & Pembarthy brassware stock ready for outlet & bulk orders"
+}
+
+@tenancy {
+  mode: "strict_wall"
+  tenant_field: "cluster_id"
+  parent_rollup_roles: ["admin"]
+}
+
+@database {
+  branch: "cl_fg_branch"
+  store: "finished_goods"
+  primary_key: "fg_sku"
+  auto_id_format: "CFG-{SEQ:3}"
+}
+
+@access {
+  roles: ["admin", "cluster_lead"]
+  screen_view: ["admin", "cluster_lead"]
+  can_create: ["admin", "cluster_lead"]
+  can_edit: ["admin", "cluster_lead"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "fg_sku" {
+    label: "Product SKU"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "static"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "cluster_id" {
+    label: "Cluster"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["MOTHKUR_HANDLOOM", "PEMBARTHY_METALWARE"]
+    default: "MOTHKUR_HANDLOOM"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "item_name" {
+    label: "Finished Item Name"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "unit_selling_price_inr" {
+    label: "Outlet Price (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "static"
+    default: 1800
+    show_in_form: true
+    show_in_table: true
+  }
+  field "available_pcs" {
+    label: "Ready Stock (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 0
+    alert_if: "< 15"
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@views {
+  kpi "Finished Pieces Ready" {
+    aggregate: "SUM(available_pcs)"
+    unit: "pcs"
+  }
+  default_sort: "fg_sku asc"
+  exports: ["csv", "json"]
+}`;
+
+export const CL_SALES_ORDERS_OMD = `@meta {
+  title: "Outlet & Bulk Sales"
+  code: "SL"
+  icon: "ShoppingBag"
+  category: "Sales & CA"
+  schema_version: 1
+  description: "Cluster retail outlet sales & bulk wholesale orders with payment tracking"
+}
+
+@tenancy {
+  mode: "strict_wall"
+  tenant_field: "cluster_id"
+  parent_rollup_roles: ["admin"]
+}
+
+@database {
+  branch: "cl_sales_branch"
+  store: "outlet_orders"
+  primary_key: "order_id"
+  auto_id_format: "CSL-2026-{SEQ:4}"
+}
+
+@access {
+  roles: ["admin", "cluster_lead"]
+  screen_view: ["admin", "cluster_lead"]
+  can_create: ["admin", "cluster_lead"]
+  can_edit: ["admin", "cluster_lead"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "order_id" {
+    label: "Order ID"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "cluster_id" {
+    label: "Cluster"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["MOTHKUR_HANDLOOM", "PEMBARTHY_METALWARE"]
+    default: "MOTHKUR_HANDLOOM"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "order_type" {
+    label: "Sale Type"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Outlet_Sale", "Bulk_Order"]
+    default: "Outlet_Sale"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "fg_sku" {
+    label: "Product SKU"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "customer_name" {
+    label: "Buyer / Wholesale Party"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "qty_pcs" {
+    label: "Qty (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 1
+    default: 10
+    show_in_form: true
+    show_in_table: true
+  }
+  field "unit_price_inr" {
+    label: "Price / pc (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "static"
+    default: 1800
+    show_in_form: true
+    show_in_table: true
+  }
+  field "order_total_inr" {
+    label: "Total (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    formula: "qty_pcs * unit_price_inr"
+    precision: 2
+    show_in_form: true
+    show_in_table: true
+  }
+  field "payment_status" {
+    label: "Payment"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Unpaid", "Paid"]
+    default: "Unpaid"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "paid_at" {
+    label: "Paid At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "status" {
+    label: "Order Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Draft", "Dispatched", "Invoiced"]
+    default: "Draft"
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@correlations {
+  link "fg_sku" {
+    target_branch: "cl_fg_branch"
+    target_store: "finished_goods"
+    key_field: "fg_sku"
+    display_field: "item_name"
+    subtext_field: "available_pcs"
+    filter: "available_pcs > 0"
+    auto_fill {
+      unit_price_inr: "unit_selling_price_inr"
+    }
+  }
+}
+
+@constraints {
+  rule "prevent_cl_fg_overdraw" {
+    when: "this.qty_pcs > lookup.fg_sku.available_pcs"
+    error_message: "Not enough finished goods stock in cluster outlet."
+  }
+}
+
+@workflow {
+  state_field: "status"
+  initial: "Draft"
+  lock_editing_in: ["Invoiced"]
+  transition "dispatch_cl_order" {
+    from: "Draft"
+    to: "Dispatched"
+    label: "Dispatch Order"
+    allowed_roles: ["admin", "cluster_lead"]
+  }
+  transition "invoice_cl_order" {
+    from: ["Draft", "Dispatched"]
+    to: "Invoiced"
+    label: "Finalize Audit"
+    allowed_roles: ["admin"]
+  }
+}
+
+@automation {
+  trigger "deduct_cl_fg" {
+    on: "state_changed"
+    when: "this.status == 'Dispatched'"
+    target_branch: "cl_fg_branch"
+    target_store: "finished_goods"
+    match_key: "fg_sku == this.fg_sku"
+    action: "decrement"
+    target_field: "available_pcs"
+    by_value: "this.qty_pcs"
+  }
+}
+
+@views {
+  kpi "Cluster Sales" {
+    aggregate: "SUM(order_total_inr)"
+    unit: "₹"
+  }
+  kpi "Unpaid Orders" {
+    aggregate: "SUM(order_total_inr)"
+    unit: "₹"
+    filter: "payment_status == 'Unpaid'"
+  }
+  default_sort: "order_id desc"
+  exports: ["csv", "json", "tally_xml"]
+}`;
+
+export const CL_EXPENSES_OMD = `@meta {
+  title: "Bills, Rent & Maintenance"
+  code: "EX"
+  icon: "Wallet"
+  category: "Finance"
+  schema_version: 1
+  description: "Current/electricity bills, shed rent, loom/lathe maintenance & wages with payment timestamps"
+}
+
+@tenancy {
+  mode: "strict_wall"
+  tenant_field: "cluster_id"
+  parent_rollup_roles: ["admin"]
+}
+
+@database {
+  branch: "cl_expense_branch"
+  store: "expenses"
+  primary_key: "expense_id"
+  auto_id_format: "CEX-2026-{SEQ:4}"
+}
+
+@access {
+  roles: ["admin", "cluster_lead"]
+  screen_view: ["admin", "cluster_lead"]
+  can_create: ["admin", "cluster_lead"]
+  can_edit: ["admin", "cluster_lead"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "expense_id" {
+    label: "Bill ID"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "cluster_id" {
+    label: "Cluster"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["MOTHKUR_HANDLOOM", "PEMBARTHY_METALWARE"]
+    default: "MOTHKUR_HANDLOOM"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "category" {
+    label: "Expense Category"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "static"
+    options: ["Electricity_Bill", "Maintenance_Cost", "Shed_Rent", "Artisan_Wages"]
+    default: "Electricity_Bill"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "description" {
+    label: "Description"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    suggest_from_history: true
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "amount_inr" {
+    label: "Amount (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "dynamic"
+    min: 1
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "payment_status" {
+    label: "Payment Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Unpaid", "Paid"]
+    default: "Unpaid"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "paid_at" {
+    label: "Paid Timestamp"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+}
+
+@views {
+  kpi "Total Cluster Expenses" {
+    aggregate: "SUM(amount_inr)"
+    unit: "₹"
+  }
+  kpi "Unpaid Bills" {
+    aggregate: "SUM(amount_inr)"
+    unit: "₹"
+    filter: "payment_status == 'Unpaid'"
+  }
+  default_sort: "expense_id desc"
+  exports: ["csv", "json", "tally_xml"]
+}`;
+
+export const DEFAULT_MODULES: OmdModuleRecord[] = [
+  // Apex Precision Fasteners
+  {
+    id: 'daily_batch_log',
+    companyId: 'apex_precision',
+    filename: 'daily_batch_log.omd',
+    title: 'Daily Batch Log',
+    description: 'Time-stamped production batches with static snapshots & busy-machine lock',
+    source: DAILY_BATCH_LOG_OMD,
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'machines',
+    companyId: 'apex_precision',
+    filename: 'machines.omd',
+    title: 'Machines & Asset Ledger',
+    description: 'Static asset specs vs dynamic runtime/maintenance timestamps',
+    source: MACHINES_OMD,
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'raw_materials',
+    companyId: 'apex_precision',
+    filename: 'raw_materials.omd',
+    title: 'Raw Materials',
+    description: 'Static supplier/cost master specs & dynamic stock levels',
+    source: RAW_MATERIALS_OMD,
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'purchase_orders',
+    companyId: 'apex_precision',
+    filename: 'purchase_orders.omd',
+    title: 'Purchase Orders (PO)',
+    description: 'Raw material POs, delivery delays, payment status & auto-restock',
+    source: PURCHASE_ORDERS_OMD,
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'finished_goods',
+    companyId: 'apex_precision',
+    filename: 'finished_goods.omd',
+    title: 'Finished Goods Stock',
+    description: 'Ready fastener inventory fed by batches & deducted on sales dispatch',
+    source: FINISHED_GOODS_OMD,
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'outlet_sales',
+    companyId: 'apex_precision',
+    filename: 'outlet_sales.omd',
+    title: 'Outlet & Bulk Sales',
+    description: 'Multi-outlet & bulk orders with payment timestamps & Tally export',
+    source: OUTLET_SALES_OMD,
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'expenses_ledger',
+    companyId: 'apex_precision',
+    filename: 'expenses_ledger.omd',
+    title: 'Operating Expenses',
+    description: 'Electricity, maintenance, rent & wages with payment tracking',
+    source: EXPENSES_OMD,
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+
+  // ni-msme Artisan Clusters
+  {
+    id: 'cl_batch_log',
+    companyId: 'nimsme_clusters',
+    filename: 'cl_batch_log.omd',
+    title: 'Cluster Production Log',
+    description: 'Handloom & metalware production batches strictly walled by cluster',
+    source: CL_BATCH_LOG_OMD,
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'cl_machines',
+    companyId: 'nimsme_clusters',
+    filename: 'cl_machines.omd',
+    title: 'Cluster Looms & Machines',
+    description: 'Mothkur pit looms & Pembarthy brass lathes with runtime & maintenance logs',
+    source: CL_MACHINES_OMD,
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'cl_raw_materials',
+    companyId: 'nimsme_clusters',
+    filename: 'cl_raw_materials.omd',
+    title: 'Threads, Dyes & Metals',
+    description: 'Cluster raw materials with supplier/price change history',
+    source: CL_RAW_MATERIALS_OMD,
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'cl_purchase_orders',
+    companyId: 'nimsme_clusters',
+    filename: 'cl_purchase_orders.omd',
+    title: 'Cluster Material POs',
+    description: 'Cluster POs with delay tracking, payment status & stock auto-credit',
+    source: CL_PURCHASE_ORDERS_OMD,
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'cl_finished_goods',
+    companyId: 'nimsme_clusters',
+    filename: 'cl_finished_goods.omd',
+    title: 'Cluster Finished Goods',
+    description: 'Handloom sarees & Pembarthy brassware ready for outlet & bulk orders',
+    source: CL_FINISHED_GOODS_OMD,
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'cl_sales_orders',
+    companyId: 'nimsme_clusters',
+    filename: 'cl_sales_orders.omd',
+    title: 'Outlet & Bulk Sales',
+    description: 'Mothkur & Pembarthy outlet sales and bulk wholesale orders',
+    source: CL_SALES_ORDERS_OMD,
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'cl_expenses',
+    companyId: 'nimsme_clusters',
+    filename: 'cl_expenses.omd',
+    title: 'Bills, Rent & Maintenance',
+    description: 'Electricity bills, maintenance, shed rent & wages with payment status',
+    source: CL_EXPENSES_OMD,
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+];
+
+// --- SEED RECORDS: APEX PRECISION FASTENERS ---
+const SEED_MACHINES: RecordData[] = [
+  {
+    machine_uid: 'MCH-INT-0001',
+    machine_code: 'CH-01',
+    asset_serial_no: 'NAT-2023-8801',
+    machine_name: 'National 5-Die Cold Header CH-01',
+    line_zone: 'Bay_A_Forming',
+    hourly_power_cost_inr: 480,
+    status: 'Operational',
+    in_operation_since: '',
+    down_since: '',
+    last_maintenance_at: isoAgo(1800),
+    last_batch_summary: 'Completed BTH-2026-0001 (SS-304)',
+    total_run_hours: 1142.5,
+  },
+  {
+    machine_uid: 'MCH-INT-0002',
+    machine_code: 'TR-04',
+    asset_serial_no: 'SAS-2024-4410',
+    machine_name: 'Saspi Flat-Die Thread Roller TR-04',
+    line_zone: 'Bay_B_Threading',
+    hourly_power_cost_inr: 310,
+    status: 'Operational',
+    in_operation_since: '',
+    down_since: '',
+    last_maintenance_at: isoAgo(900),
+    last_batch_summary: 'Completed BTH-2026-0002 (EN-8)',
+    total_run_hours: 874.0,
+  },
+  {
+    machine_uid: 'MCH-INT-0003',
+    machine_code: 'CG-02',
+    asset_serial_no: 'CIN-2022-1930',
+    machine_name: 'Cincinnati Centerless Grinder CG-02',
+    line_zone: 'Bay_C_Finishing',
+    hourly_power_cost_inr: 390,
+    status: 'Busy',
+    in_operation_since: isoAgo(95),
+    down_since: '',
+    last_maintenance_at: isoAgo(3200),
+    last_batch_summary: 'BTH-2026-0004 (RM-004)',
+    total_run_hours: 1410.0,
+  },
+  {
+    machine_uid: 'MCH-INT-0004',
+    machine_code: 'HT-01',
+    asset_serial_no: 'FUR-2021-5520',
+    machine_name: 'Continuous Mesh Belt Furnace HT-01',
+    line_zone: 'Bay_D_Heat_Treat',
+    hourly_power_cost_inr: 760,
+    status: 'Maintenance',
+    in_operation_since: '',
+    down_since: isoAgo(420),
+    last_maintenance_at: isoAgo(8000),
+    last_batch_summary: 'Thermocouple calibration',
+    total_run_hours: 1825.0,
+  },
+];
+
+const SEED_RAW_MATERIALS: RecordData[] = [
+  {
+    sku_code: 'RM-001',
+    material_name: 'SS-304 Cold Heading Wire Rod (8mm)',
+    alloy_grade: 'SS-304',
+    supplier_name: 'Jindal Stainless Wire Ltd',
+    cost_per_kg_inr: 285,
+    available_stock_kg: 1240,
+    reorder_level_kg: 300,
+    stock_status: 'In_Stock',
+  },
+  {
+    sku_code: 'RM-002',
+    material_name: 'EN-8 Carbon Steel Coil (10mm)',
+    alloy_grade: 'EN-8',
+    supplier_name: 'Tata Steel Long Products',
+    cost_per_kg_inr: 118,
+    available_stock_kg: 860,
+    reorder_level_kg: 250,
+    stock_status: 'In_Stock',
+  },
+  {
+    sku_code: 'RM-003',
+    material_name: 'Brass C360 Hex Bar (12mm)',
+    alloy_grade: 'Brass-C360',
+    supplier_name: 'Jamnagar Brass Extrusions',
+    cost_per_kg_inr: 640,
+    available_stock_kg: 135,
+    reorder_level_kg: 150,
+    stock_status: 'Low_Stock',
+  },
+  {
+    sku_code: 'RM-004',
+    material_name: 'EN-19 High-Tensile Alloy Rod (12mm)',
+    alloy_grade: 'EN-19',
+    supplier_name: 'Mahindra Sanyo Special Steel',
+    cost_per_kg_inr: 165,
+    available_stock_kg: 520,
+    reorder_level_kg: 200,
+    stock_status: 'In_Stock',
+  },
+];
+
+const SEED_POS: RecordData[] = [
+  {
+    po_id: 'PO-2026-0001',
+    material_sku: 'RM-003',
+    supplier_name: 'Jamnagar Brass Extrusions',
+    ordered_qty_kg: 400,
+    po_rate_inr: 640,
+    expected_delivery_at: isoAgo(180), // Delayed!
+    received_at: '',
+    po_status: 'Delayed',
+    payment_status: 'Unpaid',
+    paid_at: '',
+  },
+  {
+    po_id: 'PO-2026-0002',
+    material_sku: 'RM-001',
+    supplier_name: 'Jindal Stainless Wire Ltd',
+    ordered_qty_kg: 500,
+    po_rate_inr: 285,
+    expected_delivery_at: isoAhead(1440),
+    received_at: '',
+    po_status: 'In_Transit',
+    payment_status: 'Paid',
+    paid_at: isoAgo(1200),
+  },
+];
+
+const SEED_FG: RecordData[] = [
+  {
+    fg_sku: 'FG-001',
+    item_name: 'M8x30 SS-304 Hex Flange Bolt',
+    warehouse_bin: 'RACK-A1',
+    unit_selling_price_inr: 6.5,
+    available_pcs: 14500,
+  },
+  {
+    fg_sku: 'FG-002',
+    item_name: 'M10x40 EN-8 High-Tensile Stud',
+    warehouse_bin: 'RACK-B3',
+    unit_selling_price_inr: 8.0,
+    available_pcs: 9200,
+  },
+  {
+    fg_sku: 'FG-003',
+    item_name: 'M12 Brass C360 Spacer Nut',
+    warehouse_bin: 'RACK-C2',
+    unit_selling_price_inr: 11.5,
+    available_pcs: 3400,
+  },
+];
+
+const SEED_BATCH_LOGS: RecordData[] = [
+  {
+    batch_id: 'BTH-2026-0001',
+    outlet_id: 'OUTLET-A',
+    machine_code: 'CH-01',
+    machine_name_snapshot: 'National 5-Die Cold Header CH-01',
+    material_sku: 'RM-001',
+    fg_sku: 'FG-001',
+    qty_issued_kg: 50,
+    good_output_pcs: 4880,
+    unit_cost_inr: 285,
+    started_at: isoAgo(520),
+    completed_at: isoAgo(390),
+    operator_notes: 'SS-304 M8x30 hex flange bolts — smooth cold heading run.',
+    status: 'Completed',
+    created_by: 'usr_sup_a',
+  },
+  {
+    batch_id: 'BTH-2026-0002',
+    outlet_id: 'OUTLET-A',
+    machine_code: 'TR-04',
+    machine_name_snapshot: 'Saspi Flat-Die Thread Roller TR-04',
+    material_sku: 'RM-002',
+    fg_sku: 'FG-002',
+    qty_issued_kg: 60,
+    good_output_pcs: 5820,
+    unit_cost_inr: 118,
+    started_at: isoAgo(350),
+    completed_at: isoAgo(210),
+    operator_notes: 'EN-8 M10 thread rolling run.',
+    status: 'Completed',
+    created_by: 'usr_sup_a',
+  },
+  {
+    batch_id: 'BTH-2026-0003',
+    outlet_id: 'OUTLET-A',
+    machine_code: 'CH-01',
+    machine_name_snapshot: 'National 5-Die Cold Header CH-01',
+    material_sku: 'RM-003',
+    fg_sku: 'FG-003',
+    qty_issued_kg: 30,
+    good_output_pcs: 2790,
+    unit_cost_inr: 640,
+    started_at: isoAgo(160),
+    completed_at: '',
+    operator_notes: 'Brass C360 slight die wear observed; flagged for QC inspection.',
+    status: 'QC_Hold',
+    created_by: 'usr_sup_a',
+    _sla_started_at: { qc_resolution_sla: nowMs - 150 * 60_000 },
+    _updated_at_ms: nowMs - 150 * 60_000,
+  },
+  {
+    batch_id: 'BTH-2026-0004',
+    outlet_id: 'OUTLET-A',
+    machine_code: 'CG-02',
+    machine_name_snapshot: 'Cincinnati Centerless Grinder CG-02',
+    material_sku: 'RM-004',
+    fg_sku: 'FG-002',
+    qty_issued_kg: 45,
+    good_output_pcs: 4390,
+    unit_cost_inr: 165,
+    started_at: isoAgo(95),
+    completed_at: '',
+    operator_notes: 'Precision shaft grinding for Grade 10.9 studs.',
+    status: 'Running',
+    created_by: 'usr_sup_a',
+  },
+];
+
+const SEED_OUTLET_SALES: RecordData[] = [
+  {
+    order_id: 'INV-2026-0001',
+    outlet_id: 'OUTLET-A',
+    order_type: 'Bulk_Order',
+    fg_sku: 'FG-001',
+    customer_name: 'Bharat Auto Components Pvt Ltd',
+    qty_pcs: 2500,
+    unit_price_inr: 6.5,
+    payment_status: 'Paid',
+    paid_at: isoAgo(720),
+    status: 'Invoiced',
+    created_by: 'usr_owner',
+  },
+  {
+    order_id: 'INV-2026-0002',
+    outlet_id: 'OUTLET-B',
+    order_type: 'Outlet_Sale',
+    fg_sku: 'FG-003',
+    customer_name: 'Nashik Precision Motors',
+    qty_pcs: 1200,
+    unit_price_inr: 11.5,
+    payment_status: 'Unpaid',
+    paid_at: '',
+    status: 'Dispatched',
+    created_by: 'usr_mgr_b',
+  },
+  {
+    order_id: 'INV-2026-0003',
+    outlet_id: 'OUTLET-B',
+    order_type: 'Bulk_Order',
+    fg_sku: 'FG-002',
+    customer_name: 'Godavari Agri Machinery',
+    qty_pcs: 800,
+    unit_price_inr: 8.0,
+    payment_status: 'Unpaid',
+    paid_at: '',
+    status: 'Draft',
+    created_by: 'usr_mgr_b',
+  },
+];
+
+const SEED_EXPENSES: RecordData[] = [
+  {
+    expense_id: 'EXP-2026-0001',
+    outlet_id: 'OUTLET-A',
+    category: 'Electricity_Bill',
+    description: 'MSEDCL Plant A 3-Phase Industrial Power Bill',
+    amount_inr: 42500,
+    payment_status: 'Unpaid',
+    paid_at: '',
+  },
+  {
+    expense_id: 'EXP-2026-0002',
+    outlet_id: 'OUTLET-B',
+    category: 'Workshop_Rent',
+    description: 'Nashik Depot Monthly Warehouse Rent',
+    amount_inr: 18000,
+    payment_status: 'Paid',
+    paid_at: isoAgo(2880),
+  },
+];
+
+// --- SEED RECORDS: ni-msme ARTISAN CLUSTERS (Mothkur Handloom + Pembarthy Metalware) ---
+const SEED_CL_MACHINES: RecordData[] = [
+  // Mothkur Handloom
+  {
+    machine_uid: 'CLA-0001',
+    cluster_id: 'MOTHKUR_HANDLOOM',
+    machine_code: 'LOOM-01',
+    machine_name: 'Pit Loom #01 (Jacquard Saree)',
+    line_zone: 'Mothkur Shed A',
+    status: 'Busy',
+    in_operation_since: isoAgo(110),
+    down_since: '',
+    last_maintenance_at: isoAgo(2400),
+    total_run_hours: 412,
+  },
+  {
+    machine_uid: 'CLA-0002',
+    cluster_id: 'MOTHKUR_HANDLOOM',
+    machine_code: 'LOOM-02',
+    machine_name: 'Frame Loom #02 (Cotton Ikat)',
+    line_zone: 'Mothkur Shed A',
+    status: 'Operational',
+    in_operation_since: '',
+    down_since: '',
+    last_maintenance_at: isoAgo(1200),
+    total_run_hours: 318,
+  },
+  {
+    machine_uid: 'CLA-0003',
+    cluster_id: 'MOTHKUR_HANDLOOM',
+    machine_code: 'LOOM-03',
+    machine_name: 'Pit Loom #03 (Zari Border)',
+    line_zone: 'Mothkur Shed B',
+    status: 'Maintenance',
+    in_operation_since: '',
+    down_since: isoAgo(300),
+    last_maintenance_at: isoAgo(6500),
+    total_run_hours: 589,
+  },
+  // Pembarthy Metalware
+  {
+    machine_uid: 'CLA-0004',
+    cluster_id: 'PEMBARTHY_METALWARE',
+    machine_code: 'PMB-01',
+    machine_name: 'Heavy Brass Spinning Lathe #01',
+    line_zone: 'Pembarthy Foundry Bay',
+    status: 'Operational',
+    in_operation_since: '',
+    down_since: '',
+    last_maintenance_at: isoAgo(1500),
+    total_run_hours: 620,
+  },
+  {
+    machine_uid: 'CLA-0005',
+    cluster_id: 'PEMBARTHY_METALWARE',
+    machine_code: 'PMB-02',
+    machine_name: 'High-Speed Buffing & Polishing #02',
+    line_zone: 'Pembarthy Finishing Shed',
+    status: 'Busy',
+    in_operation_since: isoAgo(65),
+    down_since: '',
+    last_maintenance_at: isoAgo(2100),
+    total_run_hours: 485,
+  },
+  {
+    machine_uid: 'CLA-0006',
+    cluster_id: 'PEMBARTHY_METALWARE',
+    machine_code: 'PMB-03',
+    machine_name: 'Lost-Wax Brass Casting Furnace #03',
+    line_zone: 'Pembarthy Foundry Bay',
+    status: 'Operational',
+    in_operation_since: '',
+    down_since: '',
+    last_maintenance_at: isoAgo(900),
+    total_run_hours: 740,
+  },
+];
+
+const SEED_CL_RAW_MATERIALS: RecordData[] = [
+  {
+    sku_code: 'CRM-001',
+    cluster_id: 'MOTHKUR_HANDLOOM',
+    material_name: 'Mercerized 80s Cotton Warp Thread',
+    supplier_name: 'Pochampally Yarn Co-op',
+    cost_per_kg_inr: 460,
+    available_stock_kg: 145,
+    stock_status: 'In_Stock',
+  },
+  {
+    sku_code: 'CRM-002',
+    cluster_id: 'MOTHKUR_HANDLOOM',
+    material_name: 'Natural Indigo & Crimson Vat Dye',
+    supplier_name: 'Nalgonda Eco Dyes',
+    cost_per_kg_inr: 1250,
+    available_stock_kg: 24,
+    stock_status: 'Low_Stock',
+  },
+  {
+    sku_code: 'CRM-003',
+    cluster_id: 'PEMBARTHY_METALWARE',
+    material_name: '20-Gauge Sheet Brass Roll',
+    supplier_name: 'Secunderabad Non-Ferrous Metals',
+    cost_per_kg_inr: 690,
+    available_stock_kg: 210,
+    stock_status: 'In_Stock',
+  },
+  {
+    sku_code: 'CRM-004',
+    cluster_id: 'PEMBARTHY_METALWARE',
+    material_name: 'Bell-Metal Bronze Casting Ingot',
+    supplier_name: 'Warangal Alloy Traders',
+    cost_per_kg_inr: 840,
+    available_stock_kg: 32,
+    stock_status: 'Low_Stock',
+  },
+];
+
+const SEED_CL_POS: RecordData[] = [
+  {
+    po_id: 'CPO-2026-0001',
+    cluster_id: 'MOTHKUR_HANDLOOM',
+    material_sku: 'CRM-002',
+    supplier_name: 'Nalgonda Eco Dyes',
+    ordered_qty_kg: 50,
+    po_rate_inr: 1250,
+    expected_delivery_at: isoAgo(240), // Delayed
+    po_status: 'Delayed',
+    payment_status: 'Unpaid',
+    paid_at: '',
+  },
+  {
+    po_id: 'CPO-2026-0002',
+    cluster_id: 'PEMBARTHY_METALWARE',
+    material_sku: 'CRM-004',
+    supplier_name: 'Warangal Alloy Traders',
+    ordered_qty_kg: 120,
+    po_rate_inr: 840,
+    expected_delivery_at: isoAhead(720),
+    po_status: 'Ordered',
+    payment_status: 'Unpaid',
+    paid_at: '',
+  },
+];
+
+const SEED_CL_FG: RecordData[] = [
+  {
+    fg_sku: 'CFG-001',
+    cluster_id: 'MOTHKUR_HANDLOOM',
+    item_name: 'Mothkur Ikat Cotton Saree (Crimson)',
+    unit_selling_price_inr: 2200,
+    available_pcs: 46,
+  },
+  {
+    fg_sku: 'CFG-002',
+    cluster_id: 'MOTHKUR_HANDLOOM',
+    item_name: 'Handloom Dupatta & Stole Bundle',
+    unit_selling_price_inr: 950,
+    available_pcs: 84,
+  },
+  {
+    fg_sku: 'CFG-003',
+    cluster_id: 'PEMBARTHY_METALWARE',
+    item_name: 'Pembarthy Engraved Brass Urli Bowl (14")',
+    unit_selling_price_inr: 3400,
+    available_pcs: 28,
+  },
+  {
+    fg_sku: 'CFG-004',
+    cluster_id: 'PEMBARTHY_METALWARE',
+    item_name: 'Hand-Beaten Temple Deepam Lamp',
+    unit_selling_price_inr: 1650,
+    available_pcs: 12,
+  },
+];
+
+const SEED_CL_BATCHES: RecordData[] = [
+  {
+    batch_id: 'CLB-2026-0001',
+    cluster_id: 'MOTHKUR_HANDLOOM',
+    machine_code: 'LOOM-01',
+    material_sku: 'CRM-001',
+    fg_sku: 'CFG-001',
+    artisan_name: 'Satyamma Weaver (20+ team)',
+    qty_issued_kg: 8,
+    good_output_pcs: 38,
+    started_at: isoAgo(110),
+    status: 'Running',
+  },
+  {
+    batch_id: 'CLB-2026-0002',
+    cluster_id: 'PEMBARTHY_METALWARE',
+    machine_code: 'PMB-02',
+    material_sku: 'CRM-003',
+    fg_sku: 'CFG-003',
+    artisan_name: 'Malleshwari & Ramulu Artisans',
+    qty_issued_kg: 12,
+    good_output_pcs: 52,
+    started_at: isoAgo(65),
+    status: 'Running',
+  },
+];
+
+const SEED_CL_SALES: RecordData[] = [
+  {
+    order_id: 'CSL-2026-0001',
+    cluster_id: 'MOTHKUR_HANDLOOM',
+    order_type: 'Bulk_Order',
+    fg_sku: 'CFG-001',
+    customer_name: 'Telangana Handloom Emporium (Hyderabad)',
+    qty_pcs: 25,
+    unit_price_inr: 2200,
+    payment_status: 'Paid',
+    paid_at: isoAgo(600),
+    status: 'Dispatched',
+  },
+  {
+    order_id: 'CSL-2026-0002',
+    cluster_id: 'MOTHKUR_HANDLOOM',
+    order_type: 'Outlet_Sale',
+    fg_sku: 'CFG-002',
+    customer_name: 'Mothkur Retail Outlet Counter',
+    qty_pcs: 10,
+    unit_price_inr: 950,
+    payment_status: 'Unpaid',
+    paid_at: '',
+    status: 'Draft',
+  },
+  {
+    order_id: 'CSL-2026-0003',
+    cluster_id: 'PEMBARTHY_METALWARE',
+    order_type: 'Bulk_Order',
+    fg_sku: 'CFG-003',
+    customer_name: 'Lepakshi Handicrafts Bulk Indent',
+    qty_pcs: 15,
+    unit_price_inr: 3400,
+    payment_status: 'Unpaid',
+    paid_at: '',
+    status: 'Draft',
+  },
+];
+
+const SEED_CL_EXPENSES: RecordData[] = [
+  {
+    expense_id: 'CEX-2026-0001',
+    cluster_id: 'MOTHKUR_HANDLOOM',
+    category: 'Electricity_Bill',
+    description: 'Mothkur Dyeing & Loom Shed Current Bill',
+    amount_inr: 6400,
+    payment_status: 'Unpaid',
+    paid_at: '',
+  },
+  {
+    expense_id: 'CEX-2026-0002',
+    cluster_id: 'MOTHKUR_HANDLOOM',
+    category: 'Shed_Rent',
+    description: 'Mothkur Sales Outlet & Weaving Shed Rent',
+    amount_inr: 12000,
+    payment_status: 'Paid',
+    paid_at: isoAgo(4000),
+  },
+  {
+    expense_id: 'CEX-2026-0003',
+    cluster_id: 'PEMBARTHY_METALWARE',
+    category: 'Maintenance_Cost',
+    description: 'Lathe Bearing & Buffing Wheel Replacement',
+    amount_inr: 4800,
+    payment_status: 'Unpaid',
+    paid_at: '',
+  },
+];
+
+// --- SEED STATIC CHANGE HISTORY & ASSET LOGS ---
+const SEED_STATIC_HISTORY: StaticChangeRecord[] = [
+  {
+    id: 'SH-SEED01',
+    companyId: 'apex_precision',
+    moduleId: 'raw_materials',
+    moduleTitle: 'Raw Materials',
+    branch: 'inventory_branch',
+    store: 'raw_materials',
+    recordId: 'RM-001',
+    tenantId: 'OUTLET-A',
+    changedAt: isoAgo(4320),
+    changedBy: 'Vikram Patel',
+    reason: 'Q4 stainless wire rod supplier revision & steel surcharge',
+    changes: [
+      {
+        field: 'supplier_name',
+        label: 'Primary Supplier',
+        oldValue: 'Viraj Profiles Steel',
+        newValue: 'Jindal Stainless Wire Ltd',
+      },
+      {
+        field: 'cost_per_kg_inr',
+        label: 'Cost / kg (₹)',
+        oldValue: 268,
+        newValue: 285,
+      },
+    ],
+    oldRecordSnapshot: {
+      sku_code: 'RM-001',
+      supplier_name: 'Viraj Profiles Steel',
+      cost_per_kg_inr: 268,
+    },
+  },
+  {
+    id: 'SH-SEED02',
+    companyId: 'nimsme_clusters',
+    moduleId: 'cl_raw_materials',
+    moduleTitle: 'Threads, Dyes & Metals',
+    branch: 'cl_inventory_branch',
+    store: 'raw_materials',
+    recordId: 'CRM-001',
+    tenantId: 'MOTHKUR_HANDLOOM',
+    changedAt: isoAgo(5760),
+    changedBy: 'Srinivas Rao',
+    reason: 'Switched to direct Pochampally yarn co-op bulk rate',
+    changes: [
+      {
+        field: 'cost_per_kg_inr',
+        label: 'Rate / kg (₹)',
+        oldValue: 495,
+        newValue: 460,
+      },
+    ],
+    oldRecordSnapshot: {
+      sku_code: 'CRM-001',
+      cost_per_kg_inr: 495,
+    },
+  },
+];
+
+const SEED_ASSET_LOGS: AssetHistoryEvent[] = [
+  {
+    id: 'AST-SEED01',
+    companyId: 'apex_precision',
+    tenantId: 'OUTLET-A',
+    assetKey: 'CH-01',
+    assetName: 'National 5-Die Cold Header CH-01',
+    location: 'Bay_A_Forming',
+    eventType: 'BATCH_COMPLETED',
+    detail: 'Completed BTH-2026-0001 (4,880 pcs SS-304 Hex Bolts)',
+    occurredAt: isoAgo(390),
+    durationMinutes: 130,
+    actor: 'Ramesh Nair',
+  },
+  {
+    id: 'AST-SEED02',
+    companyId: 'apex_precision',
+    tenantId: 'OUTLET-A',
+    assetKey: 'HT-01',
+    assetName: 'Continuous Mesh Belt Furnace HT-01',
+    location: 'Bay_D_Heat_Treat',
+    eventType: 'MAINTENANCE_STARTED',
+    detail: 'Thermocouple calibration & belt tensioning started',
+    occurredAt: isoAgo(420),
+    actor: 'Ramesh Nair',
+  },
+  {
+    id: 'AST-SEED03',
+    companyId: 'nimsme_clusters',
+    tenantId: 'MOTHKUR_HANDLOOM',
+    assetKey: 'LOOM-03',
+    assetName: 'Pit Loom #03 (Zari Border)',
+    location: 'Mothkur Shed B',
+    eventType: 'MAINTENANCE_STARTED',
+    detail: 'Jacquard reed & warp beam alignment maintenance',
+    occurredAt: isoAgo(300),
+    actor: 'Lakshmi Devi',
+  },
+  {
+    id: 'AST-SEED04',
+    companyId: 'nimsme_clusters',
+    tenantId: 'PEMBARTHY_METALWARE',
+    assetKey: 'PMB-02',
+    assetName: 'High-Speed Buffing & Polishing #02',
+    location: 'Pembarthy Finishing Shed',
+    eventType: 'BATCH_STARTED',
+    detail: 'Started CLB-2026-0002 (52 Brass Urli Bowls)',
+    occurredAt: isoAgo(65),
+    actor: 'Narasimha Chary',
+  },
+];
+
+const SEED_GOVERNANCE: GovernanceRequest[] = [
+  {
+    id: 'CR-SEED01',
+    companyId: 'apex_precision',
+    moduleId: 'daily_batch_log',
+    moduleTitle: 'Daily Batch Log',
+    branch: 'production_branch',
+    store: 'batch_logs',
+    primaryKey: 'batch_id',
+    recordId: 'BTH-2026-0002',
+    requestedBy: 'Ramesh Nair',
+    requestedByRole: 'floor_supervisor',
+    requestedAt: isoAgo(90),
+    reason: 'Recounted finished crate after ultrasonic wash; +35 good pieces recovered.',
+    status: 'pending',
+    diffs: [
+      {
+        field: 'good_output_pcs',
+        label: 'Good Output (pcs)',
+        old_value: 5820,
+        new_value: 5855,
+      },
+    ],
+    proposedPatch: { good_output_pcs: 5855 },
+  },
+];
+
+let activeSeedPromise: Promise<OmdModuleRecord[]> | null = null;
+
+export async function ensureDemoSeeded(forceReset = false): Promise<OmdModuleRecord[]> {
+  if (activeSeedPromise) {
+    return activeSeedPromise;
+  }
+
+  activeSeedPromise = (async () => {
+    try {
+      if (!forceReset) {
+        const existing = await branchManager.getAllModules();
+        const isCompleteV4 =
+          existing.length >= DEFAULT_MODULES.length &&
+          existing.some((m) => m.id === 'cl_batch_log') &&
+          existing.some((m) => m.id === 'purchase_orders');
+        if (isCompleteV4) {
+          return existing;
+        }
+        if (existing.length > 0) {
+          await branchManager.clearAllDatabases();
+        }
+      } else {
+        await branchManager.clearAllDatabases();
+      }
+
+      const seedMap: Record<string, RecordData[]> = {
+        machines: SEED_MACHINES,
+        raw_materials: SEED_RAW_MATERIALS,
+        purchase_orders: SEED_POS,
+        finished_goods: SEED_FG,
+        daily_batch_log: SEED_BATCH_LOGS,
+        outlet_sales: SEED_OUTLET_SALES,
+        expenses_ledger: SEED_EXPENSES,
+        cl_machines: SEED_CL_MACHINES,
+        cl_raw_materials: SEED_CL_RAW_MATERIALS,
+        cl_purchase_orders: SEED_CL_POS,
+        cl_finished_goods: SEED_CL_FG,
+        cl_batch_log: SEED_CL_BATCHES,
+        cl_sales_orders: SEED_CL_SALES,
+        cl_expenses: SEED_CL_EXPENSES,
+      };
+
+      for (const mod of DEFAULT_MODULES) {
+        const parsed = parseOmd(mod.source);
+        if (!parsed.ok) {
+          throw new Error(`Invalid seed .omd in ${mod.filename}: ${parsed.errors[0]?.message}`);
+        }
+        await branchManager.saveModule(mod, parsed.config);
+        const rows = seedMap[mod.id];
+        if (rows) {
+          await branchManager.seedBranchRecords(parsed.config, rows);
+        }
+      }
+
+      await branchManager.seedGovernanceRequests(SEED_GOVERNANCE);
+      await branchManager.seedStaticHistory(SEED_STATIC_HISTORY);
+      await branchManager.seedAssetLogs(SEED_ASSET_LOGS);
+      return branchManager.getAllModules();
+    } finally {
+      activeSeedPromise = null;
+    }
+  })();
+
+  return activeSeedPromise;
+}
