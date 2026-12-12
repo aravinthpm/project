@@ -9,7 +9,7 @@ A browser-based modular operational data platform ("Notion meets SAP") where tea
 - **Two Seeded Operational Environments**:
   - **Apex Precision Fasteners**: 7 connected manufacturing modules (`daily_batch_log`, `machines`, `raw_materials`, `purchase_orders`, `finished_goods`, `outlet_sales`, `expenses_ledger`).
   - **ni-msme Artisan Clusters**: Strict tenant wall (`@tenancy`) separating **Mothkur Handloom** (`MOTHKUR_HANDLOOM`) and **Pembarthy Metalware** (`PEMBARTHY_METALWARE`), with a Regional Cluster Manager role able to view and record data across both clusters.
-- **2D Interactive Control Tower**: Live 4-zone shop-floor overview (Inbound Raw Materials & POs, 2D Machine/Loom Tiles, Active Batches & QC Holds, Finished Goods & Payments), timestamped asset logs, a Guided Visual Tap Pad, and a Multi-Line Notebook Register.
+- **2D Interactive Control Tower**: Live 4-zone shop-floor overview (Inbound Raw Materials & POs, 2D Machine/Loom Tiles, Active Batches & QC Holds, Finished Goods, Pending Payments), timestamped asset logs, a Guided Visual Tap Pad, and a Multi-Line Notebook Register.
 - **Editable Alert Command Center**: Cross-branch KPIs, PO/QC/maintenance/unpaid alerts, and custom KPI/alert widget builder.
 - **Static vs. Dynamic Change Ledger**: `tier: "static"` fields archive immutable previous-record snapshots & diffs with timestamps before mutation.
 - **Migration & Accounting Exports**: Excel/CSV spreadsheet import & `.omd` generator (`Excel-to-.omd`), plus CSV, JSON, and Tally XML export.

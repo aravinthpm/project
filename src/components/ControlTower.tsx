@@ -17,7 +17,7 @@ import {
   Wallet,
   Wrench,
 } from 'lucide-react';
-import { branchManager } from '../db/branchManager';
+import { branchManager, describeMaterials } from '../db/branchManager';
 import { RecordData } from '../omd/evaluator';
 import { parseOmd } from '../omd/parser';
 import { AssetHistoryEvent, OmdConfig, OmdModuleRecord } from '../omd/types';
@@ -89,10 +89,10 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
 
   // Tap-Pad state (zero typing!)
   const [tapMachine, setTapMachine] = useState<string>('');
-  const [tapMaterial, setTapMaterial] = useState<string>('');
+  // Selected material SKU -> kg for the batch being started.
+  const [tapLines, setTapLines] = useState<Record<string, number>>({});
+  const [outputDraft, setOutputDraft] = useState<Record<string, string>>({});
   const [tapFg, setTapFg] = useState<string>('');
-  const [tapQtyKg, setTapQtyKg] = useState<number>(25);
-  const [tapOutputPcs, setTapOutputPcs] = useState<number>(100);
   const [tapArtisan, setTapArtisan] = useState<string>('');
 
   // Multi-Line Notebook Register
@@ -218,13 +218,22 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
     if (!tapMachine && readyMachines.length > 0) {
       setTapMachine(String(readyMachines[0].machine_code));
     }
-    if (!tapMaterial && rawMaterials.length > 0) {
-      setTapMaterial(String(rawMaterials[0].sku_code));
-    }
     if (!tapFg && finishedGoods.length > 0) {
       setTapFg(String(finishedGoods[0].fg_sku));
     }
-  }, [readyMachines, rawMaterials, finishedGoods, tapMachine, tapMaterial, tapFg]);
+  }, [readyMachines, rawMaterials, finishedGoods, tapMachine, tapFg]);
+
+  const tapMaterials = Object.entries(tapLines).map(([material_sku, qty_kg]) => ({
+    material_sku,
+    qty_kg,
+  }));
+  const toggleMaterial = (sku: string) =>
+    setTapLines((prev) => {
+      const next = { ...prev };
+      if (sku in next) delete next[sku];
+      else next[sku] = 10;
+      return next;
+    });
 
   const runSafe = async (fn: () => Promise<void>, successText: string) => {
     setActionError(null);
@@ -243,7 +252,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
 
   const handleTapSubmitBatch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!batchRef.cfg || !tapMachine || !tapMaterial) return;
+    if (!batchRef.cfg || !tapMachine || tapMaterials.length === 0) return;
     const machObj = machines.find((m) => String(m.machine_code) === tapMachine);
     const tenantVal = String(
       machObj?.cluster_id ??
@@ -258,23 +267,23 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
     const draft: RecordData = {
       ...(isClusters ? { cluster_id: tenantVal } : { outlet_id: tenantVal }),
       machine_code: tapMachine,
-      material_sku: tapMaterial,
+      materials: tapMaterials,
       fg_sku: tapFg,
-      qty_issued_kg: tapQtyKg,
-      good_output_pcs: tapOutputPcs,
       status: 'Running',
       ...(isClusters
         ? { artisan_name: tapArtisan.trim() || `${tapMachine} Artisan Team` }
         : { operator_notes: `Logged via 2D Control Tower Tap Pad` }),
     };
 
-    await runSafe(
-      () =>
-        branchManager
-          .createRecordWithAutomation(batchRef.cfg!, draft, modules, currentUser)
-          .then(() => undefined),
-      `Started batch on ${tapMachine} using ${tapMaterial} (${tapQtyKg}kg → ${tapOutputPcs} pcs)`,
-    );
+    await runSafe(async () => {
+      await branchManager.createRecordWithAutomation(
+        batchRef.cfg!,
+        draft,
+        modules,
+        currentUser,
+      );
+      setTapLines({});
+    }, `Started batch on ${tapMachine} using ${describeMaterials(draft)}`);
   };
 
   const handleNotebookBulkSubmit = async (e: React.FormEvent) => {
@@ -283,7 +292,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
     const drafts = parseMultiLineNotebook(notebookText, batchRef.cfg);
     if (drafts.length === 0) {
       setActionError(
-        'Could not parse notebook lines. Include machine code & kg/pcs (e.g. "LOOM-02 CRM-001 10kg 42pcs").',
+        'Could not parse notebook lines. Include machine code & material kg (e.g. "LOOM-02 CRM-001 10kg").',
       );
       return;
     }
@@ -325,17 +334,28 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
     rec: RecordData,
     transitionName: string,
     msg: string,
+    values?: RecordData,
   ) => {
     if (!cfg?.workflow) return;
     const tr = cfg.workflow.transitions.find((t) => t.name === transitionName);
     if (!tr) return;
-    await runSafe(
-      () =>
-        branchManager
-          .executeWorkflowTransition(cfg, rec, tr, modules, currentUser)
-          .then(() => undefined),
-      msg,
-    );
+    let savedState = '';
+    let heldMsg = '';
+    await runSafe(async () => {
+      const res = await branchManager.executeWorkflowTransition(
+        cfg,
+        rec,
+        tr,
+        modules,
+        currentUser,
+        values,
+      );
+      savedState = String(res.savedRecord[cfg.workflow!.state_field]);
+      if (savedState !== tr.to) {
+        heldMsg = `Moved to ${savedState} instead of ${tr.to}: ${res.appliedRules.join(', ')}. Stock not added yet.`;
+      }
+    }, msg);
+    if (heldMsg) setActionBanner(heldMsg);
   };
 
   const handleMarkPaid = async (
@@ -415,7 +435,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
         </div>
       )}
 
-      {/* 4-ZONE 2D PIPELINE GRID */}
+      {/* 2D PIPELINE GRID */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
         {/* ZONE 1: INBOUND RAW MATERIALS & POs */}
         <div className="xl:col-span-3 bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden flex flex-col">
@@ -743,7 +763,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
           )}
         </div>
 
-        {/* ZONE 3 & 4: ACTIVE BATCHES + FINISHED GOODS + PAYMENTS */}
+        {/* ZONE 3, 4 & 5: ACTIVE BATCHES, FINISHED GOODS, PAYMENTS */}
         <div className="xl:col-span-4 space-y-5">
           {/* Zone 3: Active Batches */}
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
@@ -774,6 +794,9 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                     ? 'complete_cluster_batch'
                     : 'complete_batch';
                   const holdTr = isClusters ? 'hold_qc' : 'flag_qc_hold';
+                  const batchId = String(b.batch_id);
+                  const output =
+                    outputDraft[batchId] ?? String(b.good_output_pcs ?? '');
                   return (
                     <div
                       key={String(b.batch_id)}
@@ -799,18 +822,31 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                       </div>
                       <div className="text-[11px] text-slate-600 flex items-center justify-between">
                         <span>
-                          {String(b.material_sku)} ({String(b.qty_issued_kg)}kg →{' '}
-                          {String(b.good_output_pcs)} pcs)
+                          {describeMaterials(b)}
                         </span>
                         <span className="font-mono text-[10px] text-slate-500">
                           <Clock className="w-2.5 h-2.5 inline mr-0.5" />
                           {formatElapsedSince(b.started_at)}
                         </span>
                       </div>
-                      <div className="flex gap-1.5 pt-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        <input
+                          type="number"
+                          min="1"
+                          value={output}
+                          onChange={(e) =>
+                            setOutputDraft((prev) => ({
+                              ...prev,
+                              [batchId]: e.target.value,
+                            }))
+                          }
+                          placeholder="Good pcs"
+                          aria-label={`Good pieces made in ${batchId}`}
+                          className="w-20 px-2 py-1 text-[11px] border border-slate-300 rounded bg-white font-mono"
+                        />
                         <button
                           type="button"
-                          disabled={busyOp}
+                          disabled={busyOp || !(Number(output) >= 1)}
                           onClick={() =>
                             void handleTransition(
                               batchRef.cfg,
@@ -818,7 +854,8 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                               completeTr,
                               `Completed ${String(b.batch_id)}, freed ${String(
                                 b.machine_code,
-                              )} & added ${String(b.good_output_pcs)} pcs to Finished Goods.`,
+                              )} & added ${output} pcs to Finished Goods.`,
+                              { good_output_pcs: Number(output) },
                             )
                           }
                           className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold"
@@ -854,13 +891,13 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
             </div>
           </div>
 
-          {/* Zone 4: Finished Goods, Sales & Pending Payments */}
+          {/* Zone 4: Finished Goods & Dispatch */}
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <PackageCheck className="w-4 h-4 text-emerald-600" />
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
-                  4. Finished Goods &amp; Payments
+                  4. Finished Goods
                 </h3>
               </div>
               {salesRef.mod && (
@@ -892,11 +929,62 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
               </div>
 
               {salesOrders
-                .filter((s) => s.status === 'Draft' || s.payment_status !== 'Paid')
+                .filter((s) => s.status === 'Draft')
                 .map((s) => {
                   const dispatchTr = isClusters
                     ? 'dispatch_cl_order'
                     : 'dispatch_order';
+                  return (
+                    <div
+                      key={String(s.order_id)}
+                      className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-mono font-semibold text-slate-800 truncate">
+                          {String(s.order_id)} · {String(s.customer_name)}
+                        </div>
+                        <div className="text-slate-500">
+                          {String(s.order_type)} · ₹
+                          {Number(s.order_total_inr ?? 0).toLocaleString('en-IN')}
+                        </div>
+                      </div>
+                      <div className="flex gap-1 shrink-0">
+                        {s.status === 'Draft' && (
+                          <button
+                            type="button"
+                            disabled={busyOp}
+                            onClick={() =>
+                              void handleTransition(
+                                salesRef.cfg,
+                                s,
+                                dispatchTr,
+                                `Dispatched ${String(s.order_id)} & deducted FG stock.`,
+                              )
+                            }
+                            className="px-2 py-1 rounded bg-indigo-600 text-white text-[10px] font-semibold"
+                          >
+                            Dispatch
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+            </div>
+          </div>
+
+          {/* Zone 5: Money still owed, either way */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+            <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center gap-2">
+              <Wallet className="w-4 h-4 text-amber-600" />
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                5. Payments Pending
+              </h3>
+            </div>
+            <div className="p-3.5 space-y-2.5 max-h-64 overflow-y-auto">
+              {salesOrders
+                .filter((s) => s.payment_status !== 'Paid')
+                .map((s) => {
                   return (
                     <div
                       key={String(s.order_id)}
@@ -921,23 +1009,6 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                         </div>
                       </div>
                       <div className="flex gap-1 shrink-0">
-                        {s.status === 'Draft' && (
-                          <button
-                            type="button"
-                            disabled={busyOp}
-                            onClick={() =>
-                              void handleTransition(
-                                salesRef.cfg,
-                                s,
-                                dispatchTr,
-                                `Dispatched ${String(s.order_id)} & deducted FG stock.`,
-                              )
-                            }
-                            className="px-2 py-1 rounded bg-indigo-600 text-white text-[10px] font-semibold"
-                          >
-                            Dispatch
-                          </button>
-                        )}
                         {s.payment_status !== 'Paid' && (
                           <button
                             type="button"
@@ -984,6 +1055,12 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                     </button>
                   </div>
                 ))}
+              {!salesOrders.some((s) => s.payment_status !== 'Paid') &&
+                !expenses.some((ex) => ex.payment_status === 'Unpaid') && (
+                  <p className="text-xs text-slate-400 text-center py-4">
+                    Nothing pending.
+                  </p>
+                )}
             </div>
           </div>
         </div>
@@ -1077,17 +1154,17 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
               {/* Step 2: Tap Fixed Material */}
               <div className="space-y-2">
                 <label className="block text-xs font-semibold text-slate-700">
-                  2. Tap Fixed Raw Material
+                  2. Tap Raw Materials (one or more)
                 </label>
                 <div className="flex flex-wrap gap-1.5">
                   {rawMaterials.map((rm) => {
                     const sku = String(rm.sku_code);
-                    const active = tapMaterial === sku;
+                    const active = sku in tapLines;
                     return (
                       <button
                         key={sku}
                         type="button"
-                        onClick={() => setTapMaterial(sku)}
+                        onClick={() => toggleMaterial(sku)}
                         className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-all ${
                           active
                             ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
@@ -1133,56 +1210,31 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
 
             <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
               <div className="flex flex-wrap items-center gap-4">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-xs font-medium text-slate-600">Raw Qty (kg):</span>
-                  {[10, 25, 50].map((v) => (
-                    <button
-                      key={v}
-                      type="button"
-                      onClick={() => setTapQtyKg(v)}
-                      className={`px-2.5 py-1 rounded-lg text-xs font-mono border ${
-                        tapQtyKg === v
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-slate-50 text-slate-700 border-slate-200'
-                      }`}
-                    >
-                      {v}kg
-                    </button>
-                  ))}
-                  <input
-                    type="number"
-                    step="0.5"
-                    min="0.5"
-                    value={tapQtyKg}
-                    onChange={(e) => setTapQtyKg(Number(e.target.value))}
-                    className="w-20 px-2 py-1 text-xs border border-slate-300 rounded-lg font-mono"
-                  />
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  <span className="text-xs font-medium text-slate-600">Output (pcs):</span>
-                  {[25, 100, 2500].map((v) => (
-                    <button
-                      key={v}
-                      type="button"
-                      onClick={() => setTapOutputPcs(v)}
-                      className={`px-2.5 py-1 rounded-lg text-xs font-mono border ${
-                        tapOutputPcs === v
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-slate-50 text-slate-700 border-slate-200'
-                      }`}
-                    >
-                      {v}
-                    </button>
-                  ))}
-                  <input
-                    type="number"
-                    min="1"
-                    value={tapOutputPcs}
-                    onChange={(e) => setTapOutputPcs(Number(e.target.value))}
-                    className="w-24 px-2 py-1 text-xs border border-slate-300 rounded-lg font-mono"
-                  />
-                </div>
+                {tapMaterials.length === 0 && (
+                  <span className="text-xs text-slate-500">
+                    Tap a material to enter its quantity.
+                  </span>
+                )}
+                {tapMaterials.map(({ material_sku, qty_kg }) => (
+                  <label key={material_sku} className="flex items-center gap-1.5">
+                    <span className="text-xs font-mono font-medium text-slate-600">
+                      {material_sku} (kg):
+                    </span>
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="0.5"
+                      value={qty_kg}
+                      onChange={(e) =>
+                        setTapLines((prev) => ({
+                          ...prev,
+                          [material_sku]: Number(e.target.value),
+                        }))
+                      }
+                      className="w-20 px-2 py-1 text-xs border border-slate-300 rounded-lg font-mono"
+                    />
+                  </label>
+                ))}
 
                 {isClusters && (
                   <input
@@ -1197,7 +1249,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
 
               <button
                 type="submit"
-                disabled={busyOp || !tapMachine || !tapMaterial}
+                disabled={busyOp || !tapMachine || tapMaterials.length === 0}
                 className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm disabled:opacity-40"
               >
                 <Play className="w-3.5 h-3.5" />
@@ -1224,8 +1276,8 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                 onClick={() =>
                   setNotebookText(
                     isClusters
-                      ? `LOOM-02 CRM-001 CFG-001 10kg 44pcs Satyamma Team\nPMB-01 CRM-003 CFG-003 15kg 40pcs Ramulu Brass`
-                      : `CH-01 RM-001 FG-001 40kg 3920pcs\nTR-04 RM-002 FG-002 35kg 3410pcs`,
+                      ? `LOOM-02 CFG-001 CRM-001 10kg CRM-002 2kg Satyamma Team\nPMB-01 CRM-003 CFG-003 15kg Ramulu Brass`
+                      : `CH-01 FG-001 RM-001 40kg\nTR-04 FG-002 RM-002 35kg`,
                   )
                 }
                 className="text-xs font-medium text-indigo-600 hover:text-indigo-700"
@@ -1239,8 +1291,8 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
               onChange={(e) => setNotebookText(e.target.value)}
               placeholder={
                 isClusters
-                  ? 'One paper line per entry: LOOM-02 CRM-001 CFG-001 10kg 44pcs Satyamma Team'
-                  : 'One paper line per entry: CH-01 RM-001 FG-001 40kg 3920pcs'
+                  ? 'One paper line per batch: LOOM-02 CFG-001 CRM-001 10kg CRM-002 2kg Satyamma Team'
+                  : 'One paper line per batch: CH-01 FG-001 RM-001 40kg'
               }
               className="w-full p-3 rounded-xl bg-slate-50 border border-slate-300 font-mono text-xs focus:outline-none focus:border-indigo-500"
             />

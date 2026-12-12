@@ -19,9 +19,49 @@ import {
   OmdConfig,
   OmdModuleRecord,
   StaticChangeRecord,
+  TenantGuard,
   WorkflowTransition,
 } from '../omd/types';
 import { CompanyId, DemoUser } from '../types/auth';
+
+/**
+ * Batch records keep their raw materials in the "materials" line table.
+ * Older drafts (notebook lines, imports, seed rows) carry one material_sku +
+ * qty_issued_kg pair, which is turned into a single line here.
+ */
+export function normalizeMaterialLines(
+  config: OmdConfig,
+  record: RecordData,
+): RecordData {
+  if (!config.sub_schemas.some((s) => s.name === 'materials')) return record;
+  let rows = (Array.isArray(record.materials) ? record.materials : []) as RecordData[];
+  rows = rows.filter((r) => r.material_sku || Number(r.qty_kg) > 0);
+  if (rows.length === 0 && record.material_sku) {
+    rows = [
+      {
+        material_sku: record.material_sku,
+        qty_kg: record.qty_issued_kg,
+        rate_inr: record.unit_cost_inr,
+      },
+    ];
+  }
+  if (rows.length === 0) return record;
+  return {
+    ...record,
+    materials: rows,
+    material_sku: rows.map((r) => String(r.material_sku ?? '')).join(' + '),
+  };
+}
+
+export function describeMaterials(record: RecordData): string {
+  const rows = record.materials;
+  if (Array.isArray(rows) && rows.length > 0) {
+    return (rows as RecordData[])
+      .map((r) => `${String(r.material_sku)} ${String(r.qty_kg)}kg`)
+      .join(' + ');
+  }
+  return `${String(record.material_sku ?? '')} ${String(record.qty_issued_kg ?? '')}kg`;
+}
 
 export interface TelemetryEvent {
   id: string;
@@ -326,6 +366,31 @@ export class BranchDatabaseManager {
     return { updatedMod, updatedConfig };
   }
 
+  /**
+   * Open a branch to read a store another module owns.
+   *
+   * The store must be opened under the primary key it was created with: a
+   * correlation's key_field is often a secondary key (machines are keyed by
+   * machine_uid but looked up by machine_code), and opening it under that name
+   * makes IndexedDB drop and recreate the store, taking every row with it.
+   */
+  private async openBranchStoreForLookup(
+    branch: string,
+    store: string,
+    fallbackKey: string,
+  ): Promise<Dexie> {
+    const registry = await this.catalogDb.branchSchemas.get(branch);
+    const spec = registry?.stores?.[store];
+    if (!spec) {
+      return this.openBranchDb(branch, store, fallbackKey);
+    }
+    const [primaryKey, ...secondaryKeys] = spec
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean);
+    return this.openBranchDb(branch, store, primaryKey, secondaryKeys);
+  }
+
   async openBranchDb(
     branch: string,
     store: string,
@@ -399,6 +464,30 @@ export class BranchDatabaseManager {
     await db.open();
     this.branchInstances.set(branch, db);
     return db;
+  }
+
+  /**
+   * The tenant a user is confined to, or null when they may act across tenants
+   * (a superior: a role listed in @tenancy parent_rollup_roles).
+   */
+  private tenantGuard(config: OmdConfig, user?: DemoUser): TenantGuard | null {
+    if (!config.tenancy || !user) return null;
+    if (this.isTenantBypassAllowed(config, user)) return null;
+    return { field: config.tenancy.tenant_field, value: user.outletId };
+  }
+
+  /** The tenant a saved record belongs to, used to keep its side effects at home. */
+  private recordTenant(config: OmdConfig, record: RecordData): TenantGuard | null {
+    const field = config.tenancy?.tenant_field;
+    const value = field ? String(record[field] ?? '') : '';
+    return field && value ? { field, value } : null;
+  }
+
+  /** A row with no tenant stamp is shared; one stamped for another tenant is off limits. */
+  private isRowWithinTenant(guard: TenantGuard | null, row: RecordData): boolean {
+    if (!guard) return true;
+    const owner = String(row[guard.field] ?? '');
+    return !owner || owner === guard.value;
   }
 
   private isTenantBypassAllowed(config: OmdConfig, user?: DemoUser): boolean {
@@ -493,14 +582,20 @@ export class BranchDatabaseManager {
   async queryCorrelationOptions(
     link: CorrelationLink,
     user?: DemoUser,
+    sourceConfig?: OmdConfig,
   ): Promise<CorrelationOption[]> {
-    const db = await this.openBranchDb(
+    const db = await this.openBranchStoreForLookup(
       link.target_branch,
       link.target_store,
       link.key_field,
     );
     const rows = (await db.table(link.target_store).toArray()) as RecordData[];
-    const filtered = rows.filter((row) => evaluateFilter(link.filter, row, row, user));
+    const guard = sourceConfig ? this.tenantGuard(sourceConfig, user) : null;
+    const filtered = rows.filter(
+      (row) =>
+        this.isRowWithinTenant(guard, row) &&
+        evaluateFilter(link.filter, row, row, user),
+    );
 
     this.emitTelemetry({
       type: 'CORRELATION_QUERY',
@@ -520,6 +615,22 @@ export class BranchDatabaseManager {
     }));
   }
 
+  private async findLinkedRow(
+    link: CorrelationLink,
+    key: string,
+  ): Promise<RecordData | undefined> {
+    const db = await this.openBranchStoreForLookup(
+      link.target_branch,
+      link.target_store,
+      link.key_field,
+    );
+    const table = db.table(link.target_store);
+    const direct = (await table.get(key)) as RecordData | undefined;
+    if (direct) return direct;
+    const all = (await table.toArray()) as RecordData[];
+    return all.find((r) => String(r[link.key_field] ?? '') === key);
+  }
+
   private async resolveLookupsForRecord(
     config: OmdConfig,
     record: RecordData,
@@ -528,22 +639,52 @@ export class BranchDatabaseManager {
     for (const link of config.correlations) {
       const selectedKey = record[link.local_field];
       if (!selectedKey) continue;
-      const db = await this.openBranchDb(
-        link.target_branch,
-        link.target_store,
-        link.key_field,
-      );
-      const table = db.table(link.target_store);
-      let match = (await table.get(String(selectedKey))) as RecordData | undefined;
-      if (!match) {
-        const all = (await table.toArray()) as RecordData[];
-        match = all.find((r) => String(r[link.key_field] ?? '') === String(selectedKey));
-      }
+      const match = await this.findLinkedRow(link, String(selectedKey));
       if (match) {
         lookups[link.local_field] = match;
       }
     }
     return lookups;
+  }
+
+  /**
+   * A confined user may only point at rows of their own tenant. Without this a
+   * manager could spend another outlet's stock through a lookup field.
+   */
+  private async assertReferencesWithinTenant(
+    config: OmdConfig,
+    record: RecordData,
+    user?: DemoUser,
+  ): Promise<void> {
+    const guard = this.tenantGuard(config, user);
+    if (!guard) return;
+
+    for (const link of config.correlations) {
+      const [head, column] = link.local_field.split('.');
+      const keys = column
+        ? (Array.isArray(record[head]) ? (record[head] as RecordData[]) : []).map(
+            (row) => row[column],
+          )
+        : [record[head]];
+
+      for (const key of keys) {
+        if (!key) continue;
+        const row = await this.findLinkedRow(link, String(key));
+        if (!row || this.isRowWithinTenant(guard, row)) continue;
+        this.emitTelemetry({
+          type: 'TENANCY_BLOCK',
+          branch: link.target_branch,
+          store: link.target_store,
+          detail: `Blocked ${user?.role} (${guard.value}) from using ${String(key)}, owned by ${String(row[guard.field])}`,
+        });
+        throw new ConstraintError(
+          'tenancy_strict_wall',
+          `Tenant isolation block: "${String(key)}" belongs to ${String(
+            row[guard.field],
+          )}, so your account (${guard.value}) cannot use it.`,
+        );
+      }
+    }
   }
 
   private assertSecondaryKeysUnique(
@@ -584,7 +725,23 @@ export class BranchDatabaseManager {
     const lookups = await this.resolveLookupsForRecord(config, record);
 
     for (const rule of config.constraints) {
-      const violated = evaluateFilter(rule.when, record, record, user, lookups);
+      let violated = false;
+      if (rule.for_each && Array.isArray(record[rule.for_each])) {
+        const links = this.lineLinks(config, rule.for_each);
+        for (const row of record[rule.for_each] as RecordData[]) {
+          const scope = { ...record, ...row };
+          const rowLookups = await this.resolveLookupsForRecord(
+            { ...config, correlations: links },
+            row,
+          );
+          violated ||= evaluateFilter(rule.when, scope, scope, user, {
+            ...lookups,
+            ...rowLookups,
+          });
+        }
+      } else {
+        violated = evaluateFilter(rule.when, record, record, user, lookups);
+      }
       if (violated) {
         this.emitTelemetry({
           type: 'CONSTRAINT_BLOCK',
@@ -594,6 +751,61 @@ export class BranchDatabaseManager {
         });
         throw new ConstraintError(rule.name, rule.error_message);
       }
+    }
+  }
+
+  /** Fill line-table columns declared in a link's auto_fill (e.g. material rate). */
+  private async fillLineAutoValues(
+    config: OmdConfig,
+    record: RecordData,
+  ): Promise<void> {
+    for (const table of config.sub_schemas) {
+      const rows = record[table.name];
+      if (!Array.isArray(rows)) continue;
+      const links = this.lineLinks(config, table.name);
+      record[table.name] = await Promise.all(
+        (rows as RecordData[]).map(async (row) => {
+          const next = { ...row };
+          const lookups = await this.resolveLookupsForRecord(
+            { ...config, correlations: links },
+            next,
+          );
+          for (const link of links) {
+            const remote = lookups[link.local_field];
+            for (const [local, src] of Object.entries(link.auto_fill ?? {})) {
+              const missing = next[local] === undefined || next[local] === '';
+              if (missing && remote?.[src] !== undefined) next[local] = remote[src];
+            }
+          }
+          return next;
+        }),
+      );
+    }
+  }
+
+  /** Links named "<table>.<column>", re-keyed by column name. */
+  private lineLinks(config: OmdConfig, table: string): CorrelationLink[] {
+    const prefix = `${table}.`;
+    return config.correlations
+      .filter((l) => l.local_field.startsWith(prefix))
+      .map((l) => ({ ...l, local_field: l.local_field.slice(prefix.length) }));
+  }
+
+  private assertMaterialLines(config: OmdConfig, record: RecordData): void {
+    if (!config.sub_schemas.some((s) => s.name === 'materials')) return;
+    const rows = (Array.isArray(record.materials) ? record.materials : []) as RecordData[];
+    const fail = (message: string) => {
+      throw new ConstraintError('material_lines', message);
+    };
+    if (rows.length === 0) fail('Add at least one raw material.');
+    const seen = new Set<string>();
+    for (const row of rows) {
+      const sku = String(row.material_sku ?? '');
+      if (!sku || !(Number(row.qty_kg) > 0)) {
+        fail('Every material line needs a material and a quantity above 0 kg.');
+      }
+      if (seen.has(sku)) fail(`${sku} is listed twice. Combine it into one line.`);
+      seen.add(sku);
     }
   }
 
@@ -710,9 +922,12 @@ export class BranchDatabaseManager {
     const table = db.table(store);
     const existing = (await table.toArray()) as RecordData[];
 
+    const prepared = normalizeMaterialLines(config, draft);
+    await this.fillLineAutoValues(config, prepared);
+
     let record: RecordData = computeRecordFields(
       config.schema,
-      draft,
+      prepared,
       config.sub_schemas,
     );
 
@@ -729,6 +944,16 @@ export class BranchDatabaseManager {
 
     if (config.workflow?.initial && !record[config.workflow.state_field]) {
       record[config.workflow.state_field] = config.workflow.initial;
+    }
+
+    // Output fields a transition asks for are unknown while the record is new.
+    if (
+      config.workflow?.initial &&
+      record[config.workflow.state_field] === config.workflow.initial
+    ) {
+      for (const t of config.workflow.transitions) {
+        for (const name of t.requires ?? []) delete record[name];
+      }
     }
 
     if (config.tenancy && user) {
@@ -768,6 +993,8 @@ export class BranchDatabaseManager {
     this.stampOperationalTimestamps(config, record, true);
     record = computeRecordFields(config.schema, record, config.sub_schemas);
     this.assertSecondaryKeysUnique(config, record, existing);
+    this.assertMaterialLines(config, record);
+    await this.assertReferencesWithinTenant(config, record, user);
     await this.assertConstraints(config, record, user);
     this.syncSlaTimers(config, record);
 
@@ -788,11 +1015,7 @@ export class BranchDatabaseManager {
         assetName: String(record.machine_code),
         location: String(record[config.tenancy?.tenant_field ?? 'outlet_id'] ?? 'Shop Floor'),
         eventType: record.status === 'QC_Hold' ? 'QC_HOLD' : 'BATCH_STARTED',
-        detail: `Started batch ${String(record[primary_key])} (${String(
-          record.material_sku ?? '',
-        )}, ${String(record.qty_issued_kg ?? '')}kg → ${String(
-          record.good_output_pcs ?? '',
-        )} pcs)`,
+        detail: `Started batch ${String(record[primary_key])} (${describeMaterials(record)})`,
         occurredAt: String(record.created_at),
         actor: user?.name ?? 'Operator',
       });
@@ -802,11 +1025,12 @@ export class BranchDatabaseManager {
     for (const item of config.automations) {
       if (item.kind === 'trigger' && item.on === 'record_created') {
         if (!item.when || evaluateFilter(item.when, record, record, user)) {
-          const summary = await this.executeTrigger(
+          const summary = await this.runTrigger(
             item,
             record,
             allModules,
             user,
+            this.recordTenant(config, record),
           );
           if (summary) executedTriggers.push(summary);
         }
@@ -839,9 +1063,12 @@ export class BranchDatabaseManager {
       draft[config.tenancy.tenant_field] = original[config.tenancy.tenant_field];
     }
 
+    const prepared = normalizeMaterialLines(config, draft);
+    await this.fillLineAutoValues(config, prepared);
+
     let record: RecordData = computeRecordFields(
       config.schema,
-      draft,
+      prepared,
       config.sub_schemas,
     );
 
@@ -864,6 +1091,8 @@ export class BranchDatabaseManager {
     this.stampOperationalTimestamps(config, record, false);
     record = computeRecordFields(config.schema, record, config.sub_schemas);
     this.assertSecondaryKeysUnique(config, record, existingAll);
+    this.assertMaterialLines(config, record);
+    await this.assertReferencesWithinTenant(config, record, user);
     await this.assertConstraints(config, record, user);
     this.syncSlaTimers(config, record);
 
@@ -942,6 +1171,7 @@ export class BranchDatabaseManager {
     transition: WorkflowTransition,
     allModules: OmdModuleRecord[],
     user?: DemoUser,
+    values: RecordData = {},
   ): Promise<SaveExecutionResult> {
     if (!config.workflow) {
       throw new Error('Module does not define @workflow');
@@ -958,13 +1188,43 @@ export class BranchDatabaseManager {
     }
 
     const nowIso = new Date().toISOString();
-    const updated: RecordData = {
+    let updated: RecordData = {
       ...record,
       [stateField]: transition.to,
       updated_at: nowIso,
     };
 
-    if (config.database.store.includes('batch') && transition.to === 'Completed') {
+    const appliedRules: string[] = [];
+    if (transition.requires?.length) {
+      for (const name of transition.requires) {
+        const field = config.schema.find((f) => f.name === name);
+        const value = values[name] ?? record[name];
+        const min = field?.min ?? 0;
+        if (value === undefined || value === '' || !(Number(value) >= min)) {
+          throw new ConstraintError(
+            `requires_${name}`,
+            `Enter "${field?.label ?? name}" (at least ${min}) to ${transition.label}.`,
+          );
+        }
+        updated[name] = Number(value);
+      }
+      updated = computeRecordFields(config.schema, updated, config.sub_schemas);
+      // Rules such as the scrap QC hold can only be judged once output is known.
+      // A record already in the rule's target state has passed that review.
+      for (const item of config.automations) {
+        if (
+          item.kind === 'rule' &&
+          item.on === 'before_save' &&
+          String(item.to_value) !== currentState &&
+          this.applyRuleIfMatched(item, updated)
+        ) {
+          appliedRules.push(`${item.name} (${item.set_field} = ${String(item.to_value)})`);
+        }
+      }
+    }
+    const nextState = String(updated[stateField]);
+
+    if (config.database.store.includes('batch') && nextState === 'Completed') {
       updated.completed_at = nowIso;
     }
     if (config.database.store.includes('purchase') && transition.to === 'Received') {
@@ -990,7 +1250,7 @@ export class BranchDatabaseManager {
       type: 'WORKFLOW_TRANSITION',
       branch,
       store,
-      detail: `${String(updated[primary_key])}: ${currentState} → ${transition.to} (${transition.label})`,
+      detail: `${String(updated[primary_key])}: ${currentState} → ${nextState} (${transition.label})`,
     });
 
     // Write Asset History Log for machine/batch lifecycle transitions
@@ -1021,7 +1281,7 @@ export class BranchDatabaseManager {
     } else if (store.includes('batch') && updated.machine_code) {
       const startMs = record.started_at ? Date.parse(String(record.started_at)) : undefined;
       const durationMin =
-        startMs && transition.to === 'Completed'
+        startMs && nextState === 'Completed'
           ? Math.max(1, Math.round((Date.now() - startMs) / 60000))
           : undefined;
       await this.logAssetEvent({
@@ -1030,8 +1290,8 @@ export class BranchDatabaseManager {
         assetKey: String(updated.machine_code),
         assetName: String(updated.machine_code),
         location: String(updated[tf] ?? 'Shop Floor'),
-        eventType: transition.to === 'Completed' ? 'BATCH_COMPLETED' : 'QC_HOLD',
-        detail: `Batch ${String(updated[primary_key])}: ${currentState} → ${transition.to}`,
+        eventType: nextState === 'Completed' ? 'BATCH_COMPLETED' : 'QC_HOLD',
+        detail: `Batch ${String(updated[primary_key])}: ${currentState} → ${nextState}`,
         occurredAt: nowIso,
         durationMinutes: durationMin,
         actor: user?.name ?? 'Operator',
@@ -1042,18 +1302,19 @@ export class BranchDatabaseManager {
     for (const item of config.automations) {
       if (item.kind === 'trigger' && item.on === 'state_changed') {
         if (!item.when || evaluateFilter(item.when, updated, updated, user)) {
-          const summary = await this.executeTrigger(
+          const summary = await this.runTrigger(
             item,
             updated,
             allModules,
             user,
+            this.recordTenant(config, updated),
           );
           if (summary) executedTriggers.push(summary);
         }
       }
     }
 
-    return { savedRecord: updated, appliedRules: [], executedTriggers };
+    return { savedRecord: updated, appliedRules, executedTriggers };
   }
 
   async submitGovernanceChangeRequest(
@@ -1083,6 +1344,30 @@ export class BranchDatabaseManager {
         });
         patch[field.name] = newVal;
       }
+    }
+
+    for (const table of config.sub_schemas) {
+      const oldRows = originalRecord[table.name];
+      const newRows = proposedRecord[table.name];
+      if (JSON.stringify(oldRows) === JSON.stringify(newRows)) continue;
+      const show = (rows: unknown) =>
+        Array.isArray(rows)
+          ? (rows as RecordData[])
+              .map((r) =>
+                table.fields
+                  .filter((c) => !c.visible_to)
+                  .map((c) => String(r[c.name] ?? ''))
+                  .join(' '),
+              )
+              .join(' + ')
+          : '';
+      diffs.push({
+        field: table.name,
+        label: table.label,
+        old_value: show(oldRows),
+        new_value: show(newRows),
+      });
+      patch[table.name] = newRows;
     }
 
     if (diffs.length === 0) {
@@ -1158,6 +1443,7 @@ export class BranchDatabaseManager {
         const mod = allModules.find((m) => m.id === req.moduleId);
         const parsed = mod ? parseOmd(mod.source) : null;
         if (parsed && parsed.ok) {
+          updated = normalizeMaterialLines(parsed.config, updated);
           updated = computeRecordFields(
             parsed.config.schema,
             updated,
@@ -1296,7 +1582,13 @@ export class BranchDatabaseManager {
     const { branch, store, primary_key, secondary_keys } = config.database;
     const db = await this.openBranchDb(branch, store, primary_key, secondary_keys);
     const computed = records.map((r) => {
-      const next = computeRecordFields(config.schema, r, config.sub_schemas);
+      const row = normalizeMaterialLines(config, r);
+      if (row[config.workflow?.state_field ?? ''] === config.workflow?.initial) {
+        for (const t of config.workflow?.transitions ?? []) {
+          for (const name of t.requires ?? []) delete row[name];
+        }
+      }
+      const next = computeRecordFields(config.schema, row, config.sub_schemas);
       this.syncSlaTimers(config, next);
       return next;
     });
@@ -1368,11 +1660,38 @@ export class BranchDatabaseManager {
     return true;
   }
 
+  /** Run a trigger once, or once per line when it declares for_each. */
+  private async runTrigger(
+    trigger: AutomationTrigger,
+    record: RecordData,
+    allModules: OmdModuleRecord[],
+    user?: DemoUser,
+    tenant?: TenantGuard | null,
+  ): Promise<string | null> {
+    const rows = trigger.for_each ? record[trigger.for_each] : undefined;
+    if (!Array.isArray(rows)) {
+      return this.executeTrigger(trigger, record, allModules, user, tenant);
+    }
+    const summaries: string[] = [];
+    for (const row of rows as RecordData[]) {
+      const summary = await this.executeTrigger(
+        trigger,
+        { ...record, ...row },
+        allModules,
+        user,
+        tenant,
+      );
+      if (summary) summaries.push(summary);
+    }
+    return summaries.length ? summaries.join('; ') : null;
+  }
+
   private async executeTrigger(
     trigger: AutomationTrigger,
     sourceRecord: RecordData,
     allModules: OmdModuleRecord[],
     user?: DemoUser,
+    tenant?: TenantGuard | null,
   ): Promise<string | null> {
     const targetMod = allModules.find((m) => {
       const parsed = parseOmd(m.source);
@@ -1388,16 +1707,24 @@ export class BranchDatabaseManager {
     const targetSks =
       targetConfig && targetConfig.ok ? targetConfig.config.database.secondary_keys : undefined;
 
-    const targetDb = await this.openBranchDb(
-      trigger.target_branch,
-      trigger.target_store,
-      targetPk,
-      targetSks,
-    );
+    const targetDb = targetConfig?.ok
+      ? await this.openBranchDb(
+          trigger.target_branch,
+          trigger.target_store,
+          targetPk,
+          targetSks,
+        )
+      : await this.openBranchStoreForLookup(
+          trigger.target_branch,
+          trigger.target_store,
+          targetPk,
+        );
     const table = targetDb.table(trigger.target_store);
     const rows = (await table.toArray()) as RecordData[];
-    const matchedRows = rows.filter((row) =>
-      evaluateFilter(trigger.match_key, row, sourceRecord),
+    const matchedRows = rows.filter(
+      (row) =>
+        this.isRowWithinTenant(tenant ?? null, row) &&
+        evaluateFilter(trigger.match_key, row, sourceRecord),
     );
 
     if (matchedRows.length === 0) return null;

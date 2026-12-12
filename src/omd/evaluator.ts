@@ -431,6 +431,7 @@ export function computeRecordFields(
   // Then compute parent schema fields (which may aggregate sub_schema tables!)
   for (const field of schema) {
     if (isComputedDbType(field.db_type) && field.formula) {
+      if (field.compute_when && !evaluateFilter(field.compute_when, next, next)) continue;
       const prec = field.db_type === 'computed_int' ? 0 : (field.precision ?? 2);
       const val = evaluateNumericFormula(field.formula, next, prec);
       next[field.name] = val;
