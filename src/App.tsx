@@ -310,18 +310,34 @@ export function App() {
   ) => {
     if (!currentUser || !parsedActive || !parsedActive.ok) return;
     const config = parsedActive.config;
-    const res = await branchManager.executeWorkflowTransition(
-      config,
-      record,
-      transition,
-      modules,
-      currentUser,
-    );
+    const values: Record<string, unknown> = {};
+    for (const name of transition.requires ?? []) {
+      const label = config.schema.find((f) => f.name === name)?.label ?? name;
+      const answer = window.prompt(label, String(record[name] ?? ''));
+      if (answer === null) return;
+      values[name] = answer.trim();
+    }
+    let res;
+    try {
+      res = await branchManager.executeWorkflowTransition(
+        config,
+        record,
+        transition,
+        modules,
+        currentUser,
+        values,
+      );
+    } catch (err) {
+      window.alert(err instanceof Error ? err.message : 'Transition failed');
+      return;
+    }
     const refreshed = await branchManager.mountScreenBranch(config, currentUser);
     setRecords(refreshed);
     setBanner({
-      title: `Workflow transition "${transition.label}" → ${transition.to}`,
-      details: res.executedTriggers,
+      title: `Workflow transition "${transition.label}" → ${String(
+        res.savedRecord[config.workflow?.state_field ?? 'status'],
+      )}`,
+      details: [...res.appliedRules, ...res.executedTriggers],
     });
   };
 

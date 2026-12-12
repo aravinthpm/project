@@ -10,7 +10,7 @@ export interface QuickCaptureResult {
 export function getQuickCaptureHint(config: OmdConfig): string {
   const store = config.database.store;
   if (store === 'batch_logs') {
-    return 'Quick Log: e.g. "CH-01 RM-001 50kg 4880pcs" or "LOOM-02 CRM-001 12kg 24pcs"';
+    return 'Quick Log: e.g. "CH-01 RM-001 50kg" or "LOOM-02 CRM-001 12kg CRM-002 2kg"';
   }
   if (store === 'outlet_orders') {
     return 'Quick Order: e.g. "Bharat Auto 1500pcs @8"';
@@ -69,6 +69,17 @@ export function parseQuickCaptureLine(
       draft.machine_code = mach[1].toUpperCase();
       matchedFields.push('machine_code');
       remaining = remaining.replace(mach[0], '').trim();
+    }
+    // "RM-001 40kg RM-002 5kg" -> several material lines.
+    const pairRe = /\b((?:C?RM)-\d{3,4})\b\s+(\d+(?:\.\d+)?)\s*kg\b/gi;
+    const pairs = [...remaining.matchAll(pairRe)];
+    if (pairs.length > 1) {
+      draft.materials = pairs.map((p) => ({
+        material_sku: p[1].toUpperCase(),
+        qty_kg: Number(p[2]),
+      }));
+      matchedFields.push('materials');
+      for (const p of pairs) remaining = remaining.replace(p[0], '').trim();
     }
     const sku = /\b((?:C?RM)-\d{3,4})\b/i.exec(remaining);
     if (sku) {
@@ -149,7 +160,15 @@ export function parseQuickCaptureLine(
   return {
     draft,
     matchedFields,
-    summary: matchedFields.map((f) => `${f}=${String(draft[f])}`).join(' · '),
+    summary: matchedFields
+      .map((f) =>
+        f === 'materials'
+          ? `materials=${(draft.materials as RecordData[])
+              .map((r) => `${String(r.material_sku)} ${String(r.qty_kg)}kg`)
+              .join(' + ')}`
+          : `${f}=${String(draft[f])}`,
+      )
+      .join(' · '),
   };
 }
 

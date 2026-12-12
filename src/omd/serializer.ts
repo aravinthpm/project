@@ -44,6 +44,9 @@ function serializeField(f: FieldSchema, indent = '  '): string[] {
   if (f.formula) {
     lines.push(`${indent}  formula: ${q(f.formula)}`);
   }
+  if (f.compute_when) {
+    lines.push(`${indent}  compute_when: ${q(f.compute_when)}`);
+  }
   if (f.precision !== undefined) {
     lines.push(`${indent}  precision: ${f.precision}`);
   }
@@ -177,6 +180,7 @@ export function serializeOmd(config: OmdConfig): string {
     out.push('@constraints {');
     for (const c of config.constraints) {
       out.push(`  rule ${q(c.name)} {`);
+      if (c.for_each) out.push(`    for_each: ${q(c.for_each)}`);
       out.push(`    when: ${q(c.when)}`);
       out.push(`    error_message: ${q(c.error_message)}`);
       out.push('  }');
@@ -199,6 +203,7 @@ export function serializeOmd(config: OmdConfig): string {
       out.push(`    to: ${q(tr.to)}`);
       out.push(`    label: ${q(tr.label)}`);
       out.push(`    allowed_roles: ${qArr(tr.allowed_roles)}`);
+      if (tr.requires?.length) out.push(`    requires: ${qArr(tr.requires)}`);
       out.push('  }');
     }
     out.push('}', '');
@@ -232,6 +237,7 @@ export function serializeOmd(config: OmdConfig): string {
         out.push(`  trigger ${q(item.name)} {`);
         out.push(`    on: ${q(item.on)}`);
         if (item.when) out.push(`    when: ${q(item.when)}`);
+        if (item.for_each) out.push(`    for_each: ${q(item.for_each)}`);
         out.push(`    target_branch: ${q(item.target_branch)}`);
         out.push(`    target_store: ${q(item.target_store)}`);
         out.push(`    match_key: ${q(item.match_key)}`);

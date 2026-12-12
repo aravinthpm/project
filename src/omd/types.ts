@@ -84,6 +84,7 @@ export interface FieldSchema {
   placeholder?: string;
   required?: boolean;
   formula?: string;
+  compute_when?: string;
   precision?: number;
   alert_if?: string;
   visible_to?: string[];
@@ -115,6 +116,7 @@ export interface ConstraintRule {
   name: string;
   when: string;
   error_message: string;
+  for_each?: string;
 }
 
 export interface WorkflowTransition {
@@ -123,6 +125,7 @@ export interface WorkflowTransition {
   to: string;
   label: string;
   allowed_roles: string[];
+  requires?: string[];
 }
 
 export interface WorkflowConfig {
@@ -130,6 +133,12 @@ export interface WorkflowConfig {
   initial?: string;
   lock_editing_in: string[];
   transitions: WorkflowTransition[];
+}
+
+/** A tenant a user or record is confined to, e.g. { field: "outlet_id", value: "OUTLET-B" }. */
+export interface TenantGuard {
+  field: string;
+  value: string;
 }
 
 export interface GovernanceConfig {
@@ -151,6 +160,7 @@ export interface AutomationTrigger {
   name: string;
   on: 'record_created' | 'state_changed';
   when?: string;
+  for_each?: string;
   target_branch: string;
   target_store: string;
   match_key: string;

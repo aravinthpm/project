@@ -92,6 +92,7 @@ interface SearchableCorrelationSelectProps {
   link?: CorrelationLink;
   value: string;
   currentUser: DemoUser;
+  sourceConfig: OmdConfig;
   inputRef?: (el: HTMLElement | null) => void;
   onSelect: (value: string, raw?: RecordData) => void;
 }
@@ -101,6 +102,7 @@ const SearchableCorrelationSelect: React.FC<SearchableCorrelationSelectProps> = 
   link,
   value,
   currentUser,
+  sourceConfig,
   inputRef,
   onSelect,
 }) => {
@@ -130,7 +132,11 @@ const SearchableCorrelationSelect: React.FC<SearchableCorrelationSelectProps> = 
     if (!link) return;
     setLoading(true);
     try {
-      const results = await branchManager.queryCorrelationOptions(link, currentUser);
+      const results = await branchManager.queryCorrelationOptions(
+        link,
+        currentUser,
+        sourceConfig,
+      );
       setOptions(results);
       setHasFetched(true);
     } finally {
@@ -435,7 +441,18 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
       setQuickFeedback('Could not recognize values — try adding units like "50kg" or "4880pcs".');
       return;
     }
-    setDraft((prev) => ({ ...prev, ...parsed.draft }));
+    const next = { ...parsed.draft };
+    // A single quick-logged material replaces the line table.
+    if (
+      config.sub_schemas.some((s) => s.name === 'materials') &&
+      !next.materials &&
+      next.material_sku
+    ) {
+      next.materials = [
+        { material_sku: next.material_sku, qty_kg: next.qty_issued_kg ?? '' },
+      ];
+    }
+    setDraft((prev) => ({ ...prev, ...next }));
     setQuickFeedback(`Auto-filled: ${parsed.summary}`);
     setErrorMsg(null);
   };
@@ -983,6 +1000,7 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
                   link={link}
                   value={String(val ?? '')}
                   currentUser={currentUser}
+                  sourceConfig={config}
                   inputRef={(el) => {
                     fieldRefs.current[field.name] = el;
                   }}
@@ -1202,9 +1220,14 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
         const rows = Array.isArray(computedDraft[table.name])
           ? (computedDraft[table.name] as RecordData[])
           : [];
+        const columns = table.fields.filter(
+          (c) => !c.visible_to || c.visible_to.includes(currentRole),
+        );
+        // Picker dropdowns must be able to spill outside the table.
+        const hasPicker = columns.some((c) => c.db_type === 'foreign_key');
         return (
           <div key={table.name} className="px-5 pb-5">
-            <div className="border border-slate-200 rounded-xl overflow-hidden">
+            <div className="border border-slate-200 rounded-xl">
               <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
                 <span className="text-xs font-semibold text-slate-700">
                   {table.label} ({rows.length})
@@ -1218,11 +1241,11 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
                   Add Row
                 </button>
               </div>
-              <div className="overflow-x-auto">
+              <div className={hasPicker ? '' : 'overflow-x-auto'}>
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="bg-slate-50/50 border-b border-slate-200 text-[11px] uppercase text-slate-500">
-                      {table.fields.map((col) => (
+                      {columns.map((col) => (
                         <th key={col.name} className="px-3 py-2 font-semibold">
                           {col.label}
                         </th>
@@ -1233,8 +1256,37 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
                   <tbody className="divide-y divide-slate-100">
                     {rows.map((row, rIdx) => (
                       <tr key={rIdx}>
-                        {table.fields.map((col) => {
+                        {columns.map((col) => {
                           const cellVal = row[col.name];
+                          if (col.db_type === 'foreign_key') {
+                            const link = correlationByField.get(
+                              `${table.name}.${col.name}`,
+                            );
+                            return (
+                              <td key={col.name} className="px-3 py-1.5 min-w-[240px]">
+                                <SearchableCorrelationSelect
+                                  field={col}
+                                  link={link}
+                                  value={String(cellVal ?? '')}
+                                  currentUser={currentUser}
+                                  sourceConfig={config}
+                                  onSelect={(key, raw) => {
+                                    updateSubSchemaRow(table, rIdx, col, key);
+                                    for (const [local, src] of Object.entries(
+                                      link?.auto_fill ?? {},
+                                    )) {
+                                      const target = table.fields.find(
+                                        (f) => f.name === local,
+                                      );
+                                      if (target && raw?.[src] !== undefined) {
+                                        updateSubSchemaRow(table, rIdx, target, raw[src]);
+                                      }
+                                    }
+                                  }}
+                                />
+                              </td>
+                            );
+                          }
                           if (isComputedDbType(col.db_type)) {
                             const num = Number(cellVal ?? 0);
                             return (

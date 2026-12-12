@@ -75,7 +75,7 @@ export function generateTallyXml(
             )}</STOCKITEMNAME>
             <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
             <AMOUNT>${safeAmount}</AMOUNT>
-            <ACTUALQTY>${Number(rec.qty_pcs ?? rec.good_output_pcs ?? rec.available_stock_kg ?? 1)}</ACTUALQTY>
+            <ACTUALQTY>${Number(rec.qty_pcs ?? rec.good_output_pcs ?? (rec.batch_id ? 0 : rec.available_stock_kg ?? 1))}</ACTUALQTY>
           </ALLINVENTORYENTRIES.LIST>`;
 
     return `

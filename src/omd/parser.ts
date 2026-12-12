@@ -695,7 +695,12 @@ class OmdParser {
         continue;
       }
 
-      out.push({ name: nameTok.value, when, error_message });
+      out.push({
+        name: nameTok.value,
+        when,
+        error_message,
+        for_each: this.asString(props.for_each?.value),
+      });
     }
 
     this.expect('RBRACE', 'Expected "}" to close @constraints block');
@@ -741,7 +746,8 @@ class OmdParser {
           this.error(nameTok, `transition "${nameTok.value}" requires "from" and "to"`);
           continue;
         }
-        transitions.push({ name: nameTok.value, from, to, label, allowed_roles });
+        const requires = this.asStringArray(props.requires?.value);
+        transitions.push({ name: nameTok.value, from, to, label, allowed_roles, requires });
       } else {
         this.advance();
         if (!this.expect('COLON', `Expected ":" after property "${tok.value}"`)) {
@@ -1095,6 +1101,7 @@ class OmdParser {
       alert_if: this.asString(props.alert_if?.value),
       visible_to: this.asStringArray(props.visible_to?.value),
       visible_when: this.asString(props.visible_when?.value),
+      compute_when: this.asString(props.compute_when?.value),
       mask_unless: this.asStringArray(props.mask_unless?.value),
       suggest_from_history:
         typeof props.suggest_from_history?.value === 'boolean'
@@ -1146,6 +1153,7 @@ class OmdParser {
       name,
       on,
       when,
+      for_each: this.asString(props.for_each?.value),
       target_branch,
       target_store,
       match_key,

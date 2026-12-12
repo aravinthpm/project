@@ -85,12 +85,11 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     show_in_table: false
   }
   field "material_sku" {
-    label: "Raw Material"
-    db_type: "foreign_key"
-    ui_input: "searchable_dropdown"
+    label: "Materials"
+    db_type: "string"
+    ui_input: "readonly_badge"
     tier: "dynamic"
-    required: true
-    show_in_form: true
+    show_in_form: false
     show_in_table: true
   }
   field "fg_sku" {
@@ -102,12 +101,12 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     show_in_table: true
   }
   field "qty_issued_kg" {
-    label: "Raw Issued (kg)"
-    db_type: "float"
-    ui_input: "number_box"
+    label: "Total Raw Issued (kg)"
+    db_type: "computed_float"
+    ui_input: "live_formula_pill"
     tier: "dynamic"
-    min: 0.1
-    required: true
+    formula: "SUM(materials.qty_kg)"
+    compute_when: "COUNT(materials) > 0"
     show_in_form: true
     show_in_table: true
   }
@@ -117,7 +116,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     ui_input: "number_box"
     tier: "dynamic"
     min: 1
-    required: true
+    visible_when: "status != 'Running'"
     show_in_form: true
     show_in_table: true
   }
@@ -127,17 +126,19 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     ui_input: "live_formula_pill"
     tier: "dynamic"
     formula: "((qty_issued_kg * 100 - good_output_pcs) / (qty_issued_kg * 100)) * 100"
+    compute_when: "good_output_pcs > 0"
     precision: 2
     alert_if: "> 5.0"
     show_in_form: true
     show_in_table: true
   }
   field "unit_cost_inr" {
-    label: "Material Rate / kg (₹)"
-    db_type: "currency"
-    ui_input: "currency_box"
+    label: "Avg Material Rate / kg (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
     tier: "static"
-    default: 285
+    formula: "SUM(materials.line_cost_inr) / SUM(materials.qty_kg)"
+    compute_when: "SUM(materials.line_cost_inr) > 0"
     visible_to: ["admin", "owner"]
     show_in_form: true
     show_in_table: true
@@ -180,6 +181,44 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
   }
 }
 
+@sub_schema {
+  table "materials" {
+    label: "Raw Materials Used"
+    field "material_sku" {
+      label: "Raw Material"
+      db_type: "foreign_key"
+      ui_input: "searchable_dropdown"
+      show_in_form: true
+      show_in_table: true
+    }
+    field "qty_kg" {
+      label: "Qty (kg)"
+      db_type: "float"
+      ui_input: "number_box"
+      min: 0.1
+      show_in_form: true
+      show_in_table: true
+    }
+    field "rate_inr" {
+      label: "Rate / kg (₹)"
+      db_type: "currency"
+      ui_input: "currency_box"
+      visible_to: ["admin", "owner"]
+      show_in_form: true
+      show_in_table: true
+    }
+    field "line_cost_inr" {
+      label: "Line Cost (₹)"
+      db_type: "computed_currency"
+      ui_input: "live_formula_pill"
+      formula: "qty_kg * rate_inr"
+      visible_to: ["admin", "owner"]
+      show_in_form: true
+      show_in_table: true
+    }
+  }
+}
+
 @correlations {
   link "machine_code" {
     target_branch: "maintenance_branch"
@@ -192,7 +231,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
       machine_name_snapshot: "machine_name"
     }
   }
-  link "material_sku" {
+  link "materials.material_sku" {
     target_branch: "inventory_branch"
     target_store: "raw_materials"
     key_field: "sku_code"
@@ -200,7 +239,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     subtext_field: "available_stock_kg"
     filter: "available_stock_kg > 0"
     auto_fill {
-      unit_cost_inr: "cost_per_kg_inr"
+      rate_inr: "cost_per_kg_inr"
     }
   }
   link "fg_sku" {
@@ -218,7 +257,8 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     error_message: "Selected machine is Busy or in Maintenance. Complete its active batch first."
   }
   rule "prevent_stock_overdraw" {
-    when: "this.qty_issued_kg > lookup.material_sku.available_stock_kg"
+    for_each: "materials"
+    when: "this.qty_kg > lookup.material_sku.available_stock_kg"
     error_message: "Cannot issue more raw material (kg) than available in inventory."
   }
 }
@@ -244,6 +284,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     to: "Completed"
     label: "Complete & Stock FG"
     allowed_roles: ["admin", "owner", "floor_supervisor"]
+    requires: ["good_output_pcs"]
   }
 }
 
@@ -265,12 +306,13 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
 @automation {
   trigger "deduct_raw_material" {
     on: "record_created"
+    for_each: "materials"
     target_branch: "inventory_branch"
     target_store: "raw_materials"
     match_key: "sku_code == this.material_sku"
     action: "decrement"
     target_field: "available_stock_kg"
-    by_value: "this.qty_issued_kg"
+    by_value: "this.qty_kg"
   }
   trigger "log_machine_runtime" {
     on: "record_created"
@@ -1342,12 +1384,11 @@ export const CL_BATCH_LOG_OMD = `@meta {
     show_in_table: true
   }
   field "material_sku" {
-    label: "Thread / Dye / Metal"
-    db_type: "foreign_key"
-    ui_input: "searchable_dropdown"
+    label: "Materials"
+    db_type: "string"
+    ui_input: "readonly_badge"
     tier: "dynamic"
-    required: true
-    show_in_form: true
+    show_in_form: false
     show_in_table: true
   }
   field "fg_sku" {
@@ -1369,12 +1410,12 @@ export const CL_BATCH_LOG_OMD = `@meta {
     show_in_table: true
   }
   field "qty_issued_kg" {
-    label: "Material Used (kg)"
-    db_type: "float"
-    ui_input: "number_box"
+    label: "Total Material Used (kg)"
+    db_type: "computed_float"
+    ui_input: "live_formula_pill"
     tier: "dynamic"
-    min: 0.5
-    required: true
+    formula: "SUM(materials.qty_kg)"
+    compute_when: "COUNT(materials) > 0"
     show_in_form: true
     show_in_table: true
   }
@@ -1384,7 +1425,7 @@ export const CL_BATCH_LOG_OMD = `@meta {
     ui_input: "number_box"
     tier: "dynamic"
     min: 1
-    required: true
+    visible_when: "status != 'Running'"
     show_in_form: true
     show_in_table: true
   }
@@ -1394,6 +1435,7 @@ export const CL_BATCH_LOG_OMD = `@meta {
     ui_input: "live_formula_pill"
     tier: "dynamic"
     formula: "((qty_issued_kg * 5 - good_output_pcs) / (qty_issued_kg * 5)) * 100"
+    compute_when: "good_output_pcs > 0"
     precision: 2
     alert_if: "> 10.0"
     show_in_form: true
@@ -1419,6 +1461,27 @@ export const CL_BATCH_LOG_OMD = `@meta {
   }
 }
 
+@sub_schema {
+  table "materials" {
+    label: "Raw Materials Used"
+    field "material_sku" {
+      label: "Thread / Dye / Metal"
+      db_type: "foreign_key"
+      ui_input: "searchable_dropdown"
+      show_in_form: true
+      show_in_table: true
+    }
+    field "qty_kg" {
+      label: "Qty (kg)"
+      db_type: "float"
+      ui_input: "number_box"
+      min: 0.1
+      show_in_form: true
+      show_in_table: true
+    }
+  }
+}
+
 @correlations {
   link "machine_code" {
     target_branch: "cl_maintenance_branch"
@@ -1428,7 +1491,7 @@ export const CL_BATCH_LOG_OMD = `@meta {
     subtext_field: "cluster_id"
     filter: "status == 'Operational'"
   }
-  link "material_sku" {
+  link "materials.material_sku" {
     target_branch: "cl_inventory_branch"
     target_store: "raw_materials"
     key_field: "sku_code"
@@ -1451,7 +1514,8 @@ export const CL_BATCH_LOG_OMD = `@meta {
     error_message: "This Loom / Machine is currently Busy or under Maintenance."
   }
   rule "prevent_material_overdraw" {
-    when: "this.qty_issued_kg > lookup.material_sku.available_stock_kg"
+    for_each: "materials"
+    when: "this.qty_kg > lookup.material_sku.available_stock_kg"
     error_message: "Not enough thread/dye/metal stock in cluster inventory."
   }
 }
@@ -1471,18 +1535,20 @@ export const CL_BATCH_LOG_OMD = `@meta {
     to: "Completed"
     label: "Complete & Send to Outlet Stock"
     allowed_roles: ["admin", "cluster_lead"]
+    requires: ["good_output_pcs"]
   }
 }
 
 @automation {
   trigger "deduct_cluster_material" {
     on: "record_created"
+    for_each: "materials"
     target_branch: "cl_inventory_branch"
     target_store: "raw_materials"
     match_key: "sku_code == this.material_sku"
     action: "decrement"
     target_field: "available_stock_kg"
-    by_value: "this.qty_issued_kg"
+    by_value: "this.qty_kg"
   }
   trigger "lock_cluster_machine" {
     on: "record_created"
@@ -3250,7 +3316,16 @@ export async function ensureDemoSeeded(forceReset = false): Promise<OmdModuleRec
           existing.some((m) => m.id === 'cl_batch_log') &&
           existing.some((m) => m.id === 'purchase_orders');
         if (isCompleteV4) {
-          return existing;
+          const outdated = DEFAULT_MODULES.filter(
+            (mod) =>
+              (mod.id === 'daily_batch_log' || mod.id === 'cl_batch_log') &&
+              existing.some((m) => m.id === mod.id && !m.source.includes('@sub_schema')),
+          );
+          for (const mod of outdated) {
+            const parsed = parseOmd(mod.source);
+            if (parsed.ok) await branchManager.saveModule(mod, parsed.config);
+          }
+          return outdated.length > 0 ? branchManager.getAllModules() : existing;
         }
         if (existing.length > 0) {
           await branchManager.clearAllDatabases();
