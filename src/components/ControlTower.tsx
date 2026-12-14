@@ -116,6 +116,14 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
 
   const zoneOrderOf = (id: string) => orderedGroup(id).indexOf(id);
 
+  // Hiding a zone must not leave a dead gap: reflow the 12-col grid over whatever is left.
+  const visibleGridZones = TOWER_GRID_ZONES.map((z) => z.id).filter((z) => !isZoneHidden(z));
+  const zoneSpan = (id: string) => {
+    if (visibleGridZones.length <= 1) return 'xl:col-span-12';
+    if (visibleGridZones.length === 2) return id === 'z2' ? 'xl:col-span-7' : 'xl:col-span-5';
+    return id === 'z1' ? 'xl:col-span-3' : id === 'z2' ? 'xl:col-span-5' : 'xl:col-span-4';
+  };
+
   const persistTowerLayout = async (next: DashboardLayoutConfig) => {
     setTowerLayout(next);
     await branchManager.saveDashboardLayout(next);
@@ -579,7 +587,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
         {/* ZONE 1: INBOUND RAW MATERIALS & POs */}
         {!isZoneHidden('z1') && (
-        <div style={{ order: zoneOrderOf('z1') }} className="xl:col-span-3 bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden flex flex-col">
+        <div style={{ order: zoneOrderOf('z1') }} className={`${zoneSpan('z1')} bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden flex flex-col`}>
           <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Boxes className="w-4 h-4 text-amber-600" />
@@ -728,7 +736,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
 
         {/* ZONE 2: 2D SHOP FLOOR MACHINES / LOOMS */}
         {!isZoneHidden('z2') && (
-        <div style={{ order: zoneOrderOf('z2') }} className="xl:col-span-5 bg-slate-950 text-slate-100 rounded-2xl border border-slate-800 shadow-sm overflow-hidden flex flex-col">
+        <div style={{ order: zoneOrderOf('z2') }} className={`${zoneSpan('z2')} bg-slate-950 text-slate-100 rounded-2xl border border-slate-800 shadow-sm overflow-hidden flex flex-col`}>
           <div className="px-4 py-3 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Cpu className="w-4 h-4 text-indigo-400" />
@@ -909,7 +917,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
 
         {/* ZONE 3, 4 & 5: ACTIVE BATCHES, FINISHED GOODS, PAYMENTS */}
         {!isZoneHidden('z_output') && (
-        <div style={{ order: zoneOrderOf('z_output') }} className="xl:col-span-4 flex flex-col gap-5">
+        <div style={{ order: zoneOrderOf('z_output') }} className={`${zoneSpan('z_output')} flex flex-col gap-5`}>
           {/* Zone 3: Active Batches */}
           {!isZoneHidden('z3') && (
           <div style={{ order: zoneOrderOf('z3') }} className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
