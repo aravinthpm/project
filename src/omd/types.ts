@@ -314,6 +314,10 @@ export interface DashboardLayoutConfig {
   companyId: string;
   hiddenBuiltInCards: string[];
   cardOrder: string[];
+  /** Control Tower zone ids the user has hidden. */
+  hiddenTowerZones?: string[];
+  /** Control Tower zone ids in display order. */
+  towerZoneOrder?: string[];
   customWidgets: CustomDashboardWidget[];
   pinnedModuleIds: string[];
 }

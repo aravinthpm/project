@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   BookOpen,
   Boxes,
@@ -8,11 +9,14 @@ import {
   Clock,
   Cpu,
   CreditCard,
+  Eye,
+  EyeOff,
   Factory,
   Hand,
   PackageCheck,
   Play,
   Radar,
+  SlidersHorizontal,
   Truck,
   Wallet,
   Wrench,
@@ -20,9 +24,27 @@ import {
 import { branchManager, describeMaterials } from '../db/branchManager';
 import { RecordData } from '../omd/evaluator';
 import { parseOmd } from '../omd/parser';
-import { AssetHistoryEvent, OmdConfig, OmdModuleRecord } from '../omd/types';
+import {
+  AssetHistoryEvent,
+  DashboardLayoutConfig,
+  OmdConfig,
+  OmdModuleRecord,
+} from '../omd/types';
 import { DemoUser } from '../types/auth';
 import { parseMultiLineNotebook } from '../utils/quickCapture';
+import { resolveZoneOrder, swapInOrder } from '../utils/zoneLayout';
+
+const TOWER_GRID_ZONES: { id: string; label: string }[] = [
+  { id: 'z1', label: '1. Raw Materials & POs' },
+  { id: 'z2', label: '2. 2D Shop Floor' },
+  { id: 'z_output', label: 'Output Column (zones 3-5)' },
+];
+
+const TOWER_STACK_ZONES: { id: string; label: string }[] = [
+  { id: 'z3', label: '3. Active Batches' },
+  { id: 'z4', label: '4. Finished Goods' },
+  { id: 'z5', label: '5. Payments' },
+];
 
 interface ControlTowerProps {
   currentUser: DemoUser;
@@ -62,6 +84,67 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
 }) => {
   const isClusters = currentUser.companyId === 'nimsme_clusters';
   const canSwitchTenant = currentUser.role === 'admin' || currentUser.role === 'owner';
+  const [towerEditMode, setTowerEditMode] = useState(false);
+  const [towerLayout, setTowerLayout] = useState<DashboardLayoutConfig | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void branchManager
+      .getDashboardLayout(currentUser.companyId)
+      .then((saved) => {
+        if (!cancelled) setTowerLayout(saved);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser.companyId]);
+
+  const hiddenZones = towerLayout?.hiddenTowerZones ?? [];
+  const isZoneHidden = (id: string) => hiddenZones.includes(id);
+
+  // Zones reorder only within their own container: CSS `order` cannot move a child
+  // between the outer grid and the output column.
+  // shortcut: no cross-column moves, upgrade to a flat zone list if users ask for it
+  const groupIds = (id: string) =>
+    TOWER_GRID_ZONES.some((z) => z.id === id)
+      ? TOWER_GRID_ZONES.map((z) => z.id)
+      : TOWER_STACK_ZONES.map((z) => z.id);
+
+  const orderedGroup = (id: string) =>
+    resolveZoneOrder(towerLayout?.towerZoneOrder ?? [], groupIds(id));
+
+  const zoneOrderOf = (id: string) => orderedGroup(id).indexOf(id);
+
+  // Hiding a zone must not leave a dead gap: reflow the 12-col grid over whatever is left.
+  const visibleGridZones = TOWER_GRID_ZONES.map((z) => z.id).filter((z) => !isZoneHidden(z));
+  const zoneSpan = (id: string) => {
+    if (visibleGridZones.length <= 1) return 'xl:col-span-12';
+    if (visibleGridZones.length === 2) return id === 'z2' ? 'xl:col-span-7' : 'xl:col-span-5';
+    return id === 'z1' ? 'xl:col-span-3' : id === 'z2' ? 'xl:col-span-5' : 'xl:col-span-4';
+  };
+
+  const persistTowerLayout = async (next: DashboardLayoutConfig) => {
+    setTowerLayout(next);
+    await branchManager.saveDashboardLayout(next);
+  };
+
+  const toggleZone = (id: string) => {
+    if (!towerLayout) return;
+    const hidden = isZoneHidden(id)
+      ? hiddenZones.filter((z) => z !== id)
+      : [...hiddenZones, id];
+    void persistTowerLayout({ ...towerLayout, hiddenTowerZones: hidden });
+  };
+
+  const moveZone = (id: string, dir: -1 | 1) => {
+    if (!towerLayout) return;
+    const ordered = swapInOrder(orderedGroup(id), id, dir);
+    const ids = groupIds(id);
+    const others = (towerLayout.towerZoneOrder ?? []).filter((z) => !ids.includes(z));
+    void persistTowerLayout({ ...towerLayout, towerZoneOrder: [...others, ...ordered] });
+  };
+
 
   const [clusterScope, setClusterScope] = useState<string>(
     currentUser.outletId === 'HQ' ? 'ALL' : currentUser.outletId,
@@ -420,6 +503,71 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
           </div>
         )}
       </div>
+      {/* Zone customization */}
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-white border border-slate-200">
+        <button
+          type="button"
+          onClick={() => setTowerEditMode((v) => !v)}
+          className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 hover:text-indigo-600"
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5" />
+          {towerEditMode ? 'Done customizing' : 'Customize zones'}
+        </button>
+        {hiddenZones.length > 0 && !towerEditMode && (
+          <span className="text-[11px] text-slate-500">{hiddenZones.length} zone(s) hidden</span>
+        )}
+      </div>
+      {towerEditMode && (
+        <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3 space-y-2">
+          {[...TOWER_GRID_ZONES, ...TOWER_STACK_ZONES].map((z) => (
+            <div
+              key={z.id}
+              className="flex items-center justify-between gap-3 rounded-lg bg-white px-3 py-2 border border-slate-200"
+            >
+              <span
+                className={`text-xs font-medium ${
+                  isZoneHidden(z.id) ? 'text-slate-400 line-through' : 'text-slate-700'
+                }`}
+              >
+                {z.label}
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => moveZone(z.id, -1)}
+                  title="Move earlier"
+                  className="p-1 rounded hover:bg-slate-100 text-slate-500"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => moveZone(z.id, 1)}
+                  title="Move later"
+                  className="p-1 rounded hover:bg-slate-100 text-slate-500"
+                >
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => toggleZone(z.id)}
+                  title={isZoneHidden(z.id) ? 'Show zone' : 'Hide zone'}
+                  className="p-1 rounded hover:bg-slate-100 text-slate-500"
+                >
+                  {isZoneHidden(z.id) ? (
+                    <EyeOff className="w-3.5 h-3.5" />
+                  ) : (
+                    <Eye className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </div>
+            </div>
+          ))}
+          <p className="text-[11px] text-indigo-900/70">
+            Saved per company. Zones reorder within their own column.
+          </p>
+        </div>
+      )}
 
       {actionBanner && (
         <div className="px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center gap-2">
@@ -438,7 +586,8 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
       {/* 2D PIPELINE GRID */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
         {/* ZONE 1: INBOUND RAW MATERIALS & POs */}
-        <div className="xl:col-span-3 bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden flex flex-col">
+        {!isZoneHidden('z1') && (
+        <div style={{ order: zoneOrderOf('z1') }} className={`${zoneSpan('z1')} bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden flex flex-col`}>
           <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Boxes className="w-4 h-4 text-amber-600" />
@@ -583,9 +732,11 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
             )}
           </div>
         </div>
+        )}
 
         {/* ZONE 2: 2D SHOP FLOOR MACHINES / LOOMS */}
-        <div className="xl:col-span-5 bg-slate-950 text-slate-100 rounded-2xl border border-slate-800 shadow-sm overflow-hidden flex flex-col">
+        {!isZoneHidden('z2') && (
+        <div style={{ order: zoneOrderOf('z2') }} className={`${zoneSpan('z2')} bg-slate-950 text-slate-100 rounded-2xl border border-slate-800 shadow-sm overflow-hidden flex flex-col`}>
           <div className="px-4 py-3 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Cpu className="w-4 h-4 text-indigo-400" />
@@ -762,11 +913,14 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
             </div>
           )}
         </div>
+        )}
 
         {/* ZONE 3, 4 & 5: ACTIVE BATCHES, FINISHED GOODS, PAYMENTS */}
-        <div className="xl:col-span-4 space-y-5">
+        {!isZoneHidden('z_output') && (
+        <div style={{ order: zoneOrderOf('z_output') }} className={`${zoneSpan('z_output')} flex flex-col gap-5`}>
           {/* Zone 3: Active Batches */}
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+          {!isZoneHidden('z3') && (
+          <div style={{ order: zoneOrderOf('z3') }} className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Factory className="w-4 h-4 text-indigo-600" />
@@ -890,9 +1044,11 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
               )}
             </div>
           </div>
+          )}
 
           {/* Zone 4: Finished Goods & Dispatch */}
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+          {!isZoneHidden('z4') && (
+          <div style={{ order: zoneOrderOf('z4') }} className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <PackageCheck className="w-4 h-4 text-emerald-600" />
@@ -972,9 +1128,11 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                 })}
             </div>
           </div>
+          )}
 
           {/* Zone 5: Money still owed, either way */}
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+          {!isZoneHidden('z5') && (
+          <div style={{ order: zoneOrderOf('z5') }} className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center gap-2">
               <Wallet className="w-4 h-4 text-amber-600" />
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
@@ -1063,7 +1221,9 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                 )}
             </div>
           </div>
+          )}
         </div>
+        )}
       </div>
 
       {/* DIRECT FRICTIONLESS ENTRY PANEL: GUIDED VISUAL TAP PAD + MULTI-LINE PAPER NOTEBOOK REGISTER */}
