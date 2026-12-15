@@ -26,6 +26,8 @@ const EVENT_BADGE: Record<TelemetryEvent['type'], string> = {
   BULK_IMPORT: 'bg-lime-50 text-lime-700 border-lime-200',
   STATIC_HISTORY: 'bg-violet-50 text-violet-700 border-violet-200',
   ASSET_LOG: 'bg-sky-50 text-sky-700 border-sky-200',
+  COMMENT_LOG: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  WORKSPACE_ADMIN: 'bg-indigo-50 text-indigo-700 border-indigo-200',
   RESET_DEMO: 'bg-slate-100 text-slate-700 border-slate-200',
 };
 

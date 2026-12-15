@@ -310,6 +310,41 @@ export interface CustomDashboardWidget {
   alertThreshold?: number;
 }
 
+export interface CompanyBranding {
+  companyId: string;
+  name: string;
+  tagline: string;
+  badge: string;
+  iconName?: string;
+  logoUrl?: string;
+}
+
+export interface WorkflowPhaseTemplate {
+  id: string;
+  order: number;
+  placeName: string;
+  taskTitle: string;
+  assignedTo: string;
+  assignedRole: string;
+  targetHours: number;
+}
+
+export interface OperationalComment {
+  id: string;
+  companyId: string;
+  recordId: string;
+  batchId?: string;
+  vendorCode?: string;
+  moduleId: string;
+  channel: 'Call' | 'WhatsApp' | 'Floor_Note' | 'Manager_Reply';
+  author: string;
+  authorRole: string;
+  phaseLabel?: string;
+  message: string;
+  severity: 'info' | 'warning' | 'resolved';
+  createdAt: string;
+}
+
 export interface DashboardLayoutConfig {
   companyId: string;
   hiddenBuiltInCards: string[];
@@ -320,4 +355,6 @@ export interface DashboardLayoutConfig {
   towerZoneOrder?: string[];
   customWidgets: CustomDashboardWidget[];
   pinnedModuleIds: string[];
+  /** Admin-defined modular phase breakdowns ("From place -> Next place") per workspace. */
+  workflowBreakdowns?: Record<string, WorkflowPhaseTemplate[]>;
 }

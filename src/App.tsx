@@ -6,6 +6,7 @@ import {
   Database,
   GitBranch,
   Layers,
+  Settings,
   ShieldAlert,
   Sparkles,
   X,
@@ -26,14 +27,18 @@ import { QuickJumpBar, QuickJumpTarget } from './components/QuickJumpBar';
 import { NavSection, Sidebar } from './components/Sidebar';
 import { SubPagesWorkspace } from './components/SubPagesWorkspace';
 import { VisualDbFlow } from './components/VisualDbFlow';
+import { WorkspaceSettingsModal } from './components/WorkspaceSettingsModal';
 import { branchManager, SaveExecutionResult } from './db/branchManager';
 import { ensureDemoSeeded } from './db/seedData';
 import { RecordData } from './omd/evaluator';
 import { parseOmd } from './omd/parser';
 import {
+  CompanyBranding,
+  DashboardLayoutConfig,
   GovernanceRequest,
   OmdConfig,
   OmdModuleRecord,
+  WorkflowPhaseTemplate,
   WorkflowTransition,
 } from './omd/types';
 import { DEMO_USERS, DemoUser } from './types/auth';
@@ -65,6 +70,15 @@ export function App() {
   const [loadingScreen, setLoadingScreen] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
+  const [branding, setBranding] = useState<CompanyBranding | null>(null);
+  const [dashboardLayout, setDashboardLayout] = useState<DashboardLayoutConfig | null>(
+    null,
+  );
+  const [settingsModal, setSettingsModal] = useState<{
+    open: boolean;
+    tab: 'workspace' | 'branding';
+    moduleId?: string;
+  }>({ open: false, tab: 'workspace' });
   const [banner, setBanner] = useState<{
     title: string;
     details: string[];
@@ -73,10 +87,16 @@ export function App() {
   const refreshCatalogForUser = useCallback(async (user: DemoUser | null) => {
     await ensureDemoSeeded(false);
     if (!user) return;
-    const compMods = await branchManager.getAllModules(user.companyId);
+    const [compMods, reqs, brand, layout] = await Promise.all([
+      branchManager.getAllModules(user.companyId),
+      branchManager.getGovernanceRequests(user.companyId),
+      branchManager.getCompanyBranding(user.companyId),
+      branchManager.getDashboardLayout(user.companyId),
+    ]);
     setModules(compMods);
-    const reqs = await branchManager.getGovernanceRequests(user.companyId);
     setGovernanceRequests(reqs);
+    setBranding(brand);
+    setDashboardLayout(layout);
     setActiveModuleId((prev) =>
       compMods.some((m) => m.id === prev) ? prev : (compMods[0]?.id ?? ''),
     );
@@ -538,6 +558,7 @@ export function App() {
         activeSection={activeSection}
         activeModuleId={activeModule?.id ?? ''}
         pendingGovernanceCount={pendingGovCount}
+        branding={branding}
         onSelectSection={(sec, modId) => {
           setActiveSection(sec);
           if (modId) {
@@ -548,6 +569,12 @@ export function App() {
           setBanner(null);
         }}
         onOpenNewModule={() => setIsNewModalOpen(true)}
+        onOpenWorkspaceSettings={(modId) =>
+          setSettingsModal({ open: true, tab: 'workspace', moduleId: modId })
+        }
+        onOpenBrandingSettings={() =>
+          setSettingsModal({ open: true, tab: 'branding', moduleId: activeModule?.id })
+        }
         onResetDemo={handleResetDemo}
         isResetting={isResetting}
       />
@@ -631,6 +658,23 @@ export function App() {
                 <h2 className="text-base font-semibold text-slate-900">
                   {config?.meta?.title ?? activeModule.title}
                 </h2>
+                {currentUser.canConfigureSystem && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSettingsModal({
+                        open: true,
+                        tab: 'workspace',
+                        moduleId: activeModule.id,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200"
+                    title="Edit workspace title, subtitle, logo, shortcut, workflow steps or delete"
+                  >
+                    <Settings className="w-3 h-3" />
+                    Settings / Delete
+                  </button>
+                )}
                 {config && (
                   <span className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
                     <GitBranch className="w-3 h-3" />
@@ -714,6 +758,7 @@ export function App() {
                 currentUser={currentUser}
                 modules={modules}
                 governanceRequests={governanceRequests}
+                branding={branding}
                 onNavigate={(sec, modId) => {
                   setActiveSection(sec);
                   if (modId) {
@@ -885,6 +930,85 @@ export function App() {
         onClose={() => setIsNewModalOpen(false)}
         onCreate={handleCreateNewModule}
       />
+
+      {branding && (
+        <WorkspaceSettingsModal
+          isOpen={settingsModal.open}
+          initialTab={settingsModal.tab}
+          moduleRecord={
+            modules.find((m) => m.id === settingsModal.moduleId) ?? activeModule ?? null
+          }
+          branding={branding}
+          initialPhases={
+            dashboardLayout?.workflowBreakdowns?.[
+              settingsModal.moduleId ?? activeModule?.id ?? ''
+            ] ?? []
+          }
+          onClose={() => setSettingsModal((prev) => ({ ...prev, open: false }))}
+          onSaveWorkspace={async (
+            modId: string,
+            nextTitle: string,
+            nextDesc: string,
+            updatedSource: string,
+            updatedConfig: OmdConfig,
+            phases: WorkflowPhaseTemplate[],
+          ) => {
+            const target = modules.find((m) => m.id === modId);
+            if (!target) return;
+            const updatedMod: OmdModuleRecord = {
+              ...target,
+              title: nextTitle,
+              description: nextDesc,
+              source: updatedSource,
+              updatedAt: new Date().toISOString(),
+            };
+            await branchManager.saveModule(updatedMod, updatedConfig);
+            const curLayout =
+              dashboardLayout ??
+              (await branchManager.getDashboardLayout(currentUser.companyId));
+            const nextLayout: DashboardLayoutConfig = {
+              ...curLayout,
+              workflowBreakdowns: {
+                ...(curLayout.workflowBreakdowns ?? {}),
+                [modId]: phases,
+              },
+            };
+            await branchManager.saveDashboardLayout(nextLayout);
+            await refreshCatalogForUser(currentUser);
+            setBanner({
+              title: `Updated workspace "${nextTitle}" (${updatedConfig.meta?.code ?? ''})`,
+              details: [
+                `${phases.length} modular workflow step(s) saved`,
+              ],
+            });
+          }}
+          onDeleteWorkspace={async (modId: string, wipeBranchDb: boolean) => {
+            const target = modules.find((m) => m.id === modId);
+            if (!target) return;
+            await branchManager.deleteWorkspace(target, wipeBranchDb);
+            await refreshCatalogForUser(currentUser);
+            if (activeModuleId === modId) {
+              setActiveSection('dashboard');
+            }
+            setBanner({
+              title: `Deleted workspace "${target.title}"`,
+              details: [
+                wipeBranchDb
+                  ? 'Removed module and deleted its isolated IndexedDB branch'
+                  : 'Removed workspace from navigation',
+              ],
+            });
+          }}
+          onSaveBranding={async (nextBranding: CompanyBranding) => {
+            await branchManager.saveCompanyBranding(nextBranding);
+            setBranding(nextBranding);
+            setBanner({
+              title: `Updated company branding: ${nextBranding.name} (${nextBranding.badge})`,
+              details: [nextBranding.tagline || 'Applied across navigation & Command Center'],
+            });
+          }}
+        />
+      )}
     </div>
   );
 }

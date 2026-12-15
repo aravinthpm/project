@@ -1,10 +1,12 @@
-import { RecordData } from '../omd/evaluator';
+﻿import { RecordData } from '../omd/evaluator';
 import { parseOmd } from '../omd/parser';
 import {
   AssetHistoryEvent,
   GovernanceRequest,
   OmdModuleRecord,
+  OperationalComment,
   StaticChangeRecord,
+  WorkflowPhaseTemplate,
 } from '../omd/types';
 import { branchManager } from './branchManager';
 
@@ -133,7 +135,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     show_in_table: true
   }
   field "unit_cost_inr" {
-    label: "Avg Material Rate / kg (₹)"
+    label: "Avg Material Rate / kg (â‚¹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "static"
@@ -200,7 +202,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
       show_in_table: true
     }
     field "rate_inr" {
-      label: "Rate / kg (₹)"
+      label: "Rate / kg (â‚¹)"
       db_type: "currency"
       ui_input: "currency_box"
       visible_to: ["admin", "owner"]
@@ -208,7 +210,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
       show_in_table: true
     }
     field "line_cost_inr" {
-      label: "Line Cost (₹)"
+      label: "Line Cost (â‚¹)"
       db_type: "computed_currency"
       ui_input: "live_formula_pill"
       formula: "qty_kg * rate_inr"
@@ -451,7 +453,7 @@ export const MACHINES_OMD = `@meta {
     show_in_table: true
   }
   field "hourly_power_cost_inr" {
-    label: "Power Cost / Hr (₹)"
+    label: "Power Cost / Hr (â‚¹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -614,7 +616,7 @@ export const RAW_MATERIALS_OMD = `@meta {
     show_in_table: true
   }
   field "cost_per_kg_inr" {
-    label: "Cost / kg (₹)"
+    label: "Cost / kg (â‚¹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -645,7 +647,7 @@ export const RAW_MATERIALS_OMD = `@meta {
     show_in_table: true
   }
   field "stock_value_inr" {
-    label: "Stock Valuation (₹)"
+    label: "Stock Valuation (â‚¹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
@@ -767,7 +769,7 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "po_rate_inr" {
-    label: "PO Rate / kg (₹)"
+    label: "PO Rate / kg (â‚¹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -776,7 +778,7 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "po_total_inr" {
-    label: "PO Value (₹)"
+    label: "PO Value (â‚¹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
@@ -885,7 +887,7 @@ export const PURCHASE_ORDERS_OMD = `@meta {
   }
   kpi "Unpaid PO Value" {
     aggregate: "SUM(po_total_inr)"
-    unit: "₹"
+    unit: "â‚¹"
     filter: "payment_status != 'Paid'"
   }
   kpi "Delayed Deliveries" {
@@ -948,7 +950,7 @@ export const FINISHED_GOODS_OMD = `@meta {
     show_in_table: true
   }
   field "unit_selling_price_inr" {
-    label: "Selling Price / pc (₹)"
+    label: "Selling Price / pc (â‚¹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -968,7 +970,7 @@ export const FINISHED_GOODS_OMD = `@meta {
     show_in_table: true
   }
   field "fg_valuation_inr" {
-    label: "Stock Value (₹)"
+    label: "Stock Value (â‚¹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
@@ -987,7 +989,7 @@ export const FINISHED_GOODS_OMD = `@meta {
   }
   kpi "Total FG Value" {
     aggregate: "SUM(fg_valuation_inr)"
-    unit: "₹"
+    unit: "â‚¹"
   }
   default_sort: "fg_sku asc"
   exports: ["csv", "json"]
@@ -1083,7 +1085,7 @@ export const OUTLET_SALES_OMD = `@meta {
     show_in_table: true
   }
   field "unit_price_inr" {
-    label: "Price / pc (₹)"
+    label: "Price / pc (â‚¹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -1093,7 +1095,7 @@ export const OUTLET_SALES_OMD = `@meta {
     show_in_table: true
   }
   field "order_total_inr" {
-    label: "Order Total (₹)"
+    label: "Order Total (â‚¹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
@@ -1193,11 +1195,11 @@ export const OUTLET_SALES_OMD = `@meta {
 @views {
   kpi "Total Sales Revenue" {
     aggregate: "SUM(order_total_inr)"
-    unit: "₹"
+    unit: "â‚¹"
   }
   kpi "Unpaid Receivables" {
     aggregate: "SUM(order_total_inr)"
-    unit: "₹"
+    unit: "â‚¹"
     filter: "payment_status != 'Paid'"
   }
   kpi "Bulk Orders" {
@@ -1278,7 +1280,7 @@ export const EXPENSES_OMD = `@meta {
     show_in_table: true
   }
   field "amount_inr" {
-    label: "Amount (₹)"
+    label: "Amount (â‚¹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "dynamic"
@@ -1310,15 +1312,394 @@ export const EXPENSES_OMD = `@meta {
 @views {
   kpi "Total Expenses" {
     aggregate: "SUM(amount_inr)"
-    unit: "₹"
+    unit: "â‚¹"
   }
   kpi "Unpaid Bills" {
     aggregate: "SUM(amount_inr)"
-    unit: "₹"
+    unit: "â‚¹"
     filter: "payment_status == 'Unpaid'"
   }
   default_sort: "expense_id desc"
   exports: ["csv", "json", "tally_xml"]
+}`;
+
+export const VENDORS_OMD = `@meta {
+  title: "3rd-Party Vendors"
+  code: "VN"
+  icon: "Users"
+  category: "External Partners"
+  schema_version: 1
+  description: "Separate 3rd-party coating, heat-treatment & testing vendor directory with turnaround SLA benchmarks"
+}
+
+@database {
+  branch: "vendor_directory_branch"
+  store: "vendors"
+  primary_key: "vendor_uid"
+  auto_id_format: "VND-INT-{SEQ:4}"
+  secondary_keys: ["vendor_code"]
+}
+
+@access {
+  roles: ["admin", "owner", "floor_supervisor"]
+  screen_view: ["admin", "owner", "floor_supervisor"]
+  can_create: ["admin", "owner"]
+  can_edit: ["admin", "owner"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "vendor_uid" {
+    label: "System PK"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "static"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "vendor_code" {
+    label: "Vendor Code (SK)"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    placeholder: "e.g., VND-001"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "vendor_name" {
+    label: "3rd-Party Vendor Name"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "process_specialty" {
+    label: "Process Specialty"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["Zinc_Coating", "Lab_Testing", "Heat_Treatment", "Surface_Passivation"]
+    default: "Zinc_Coating"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "location" {
+    label: "Plant / Lab Location"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "contact_person" {
+    label: "Contact Person"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "phone" {
+    label: "Call / WhatsApp No."
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "sla_hours" {
+    label: "Promised Turnaround (hrs)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    min: 1
+    default: 24
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "status" {
+    label: "Partner Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Active", "Delayed_Flag", "Paused"]
+    default: "Active"
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@views {
+  kpi "Total 3rd-Party Vendors" {
+    aggregate: "COUNT(vendor_uid)"
+    unit: "vendors"
+  }
+  kpi "Active Partners" {
+    aggregate: "COUNT(vendor_uid)"
+    filter: "status == 'Active'"
+    unit: "vendors"
+  }
+  default_sort: "vendor_code asc"
+  exports: ["csv", "json"]
+}`;
+
+export const VENDOR_WORKS_OMD = `@meta {
+  title: "3rd-Party Works & Handoffs"
+  code: "VW"
+  icon: "GitFork"
+  category: "External Process"
+  schema_version: 1
+  description: "Leg-by-leg outsourced coating & testing tracking (from place -> next place) with turnaround & delay analysis"
+}
+
+@tenancy {
+  mode: "strict_wall"
+  tenant_field: "outlet_id"
+  parent_rollup_roles: ["admin", "owner"]
+}
+
+@database {
+  branch: "vendor_works_branch"
+  store: "vendor_works"
+  primary_key: "work_id"
+  auto_id_format: "VW-2026-{SEQ:4}"
+}
+
+@access {
+  roles: ["admin", "owner", "floor_supervisor"]
+  screen_view: ["admin", "owner", "floor_supervisor"]
+  can_create: ["admin", "owner", "floor_supervisor"]
+  can_edit: ["admin", "owner", "floor_supervisor"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "work_id" {
+    label: "Work Leg ID"
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "outlet_id" {
+    label: "Plant / Outlet"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["OUTLET-A", "OUTLET-B"]
+    default: "OUTLET-A"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "batch_ref" {
+    label: "Batch ID"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "hop_seq" {
+    label: "Handoff Step #"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 1
+    default: 1
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "from_place" {
+    label: "From Place"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    suggest_from_history: true
+    placeholder: "e.g., Bay A Forming (CH-01)"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "vendor_code" {
+    label: "3rd-Party Vendor"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "to_place" {
+    label: "Next Place (Destination)"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    suggest_from_history: true
+    placeholder: "e.g., Shree Balaji Zinc Coaters"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "process_step" {
+    label: "Outsourced Process"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "dynamic"
+    options: ["Zinc_Coating", "Lab_Testing", "Heat_Treatment", "Surface_Passivation"]
+    default: "Zinc_Coating"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "assigned_to" {
+    label: "Coordinator / Owner"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    suggest_from_history: true
+    default: "Ramesh Nair"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "qty_sent_pcs" {
+    label: "Qty Sent (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 1
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "qty_returned_pcs" {
+    label: "Qty Returned (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 0
+    default: 0
+    show_in_form: true
+    show_in_table: true
+  }
+  field "dispatched_at" {
+    label: "Dispatched At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "due_at" {
+    label: "Expected Return Due"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "completed_at" {
+    label: "Vendor Done / Returned At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "actual_hours" {
+    label: "Time Taken (hrs)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    default: 0
+    show_in_form: true
+    show_in_table: true
+  }
+  field "last_channel" {
+    label: "Last Update Via"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Call", "WhatsApp", "In_Person"]
+    default: "Call"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "last_update_note" {
+    label: "Latest Call / WhatsApp Note"
+    db_type: "text"
+    ui_input: "textarea"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: false
+  }
+  field "vendor_cost_inr" {
+    label: "Job Charge (â‚¹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "dynamic"
+    default: 0
+    visible_to: ["admin", "owner"]
+    show_in_form: true
+    show_in_table: true
+  }
+  field "status" {
+    label: "Current Leg Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Dispatched", "Vendor_Received", "In_Process", "Ready_For_Pickup", "Returned", "Delayed_Issue"]
+    default: "Dispatched"
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@correlations {
+  link "batch_ref" {
+    target_branch: "production_branch"
+    target_store: "batch_logs"
+    key_field: "batch_id"
+    display_field: "batch_id"
+    subtext_field: "status"
+  }
+  link "vendor_code" {
+    target_branch: "vendor_directory_branch"
+    target_store: "vendors"
+    key_field: "vendor_code"
+    display_field: "vendor_name"
+    subtext_field: "phone"
+    filter: "status != 'Paused'"
+    auto_fill {
+      to_place: "vendor_name"
+    }
+  }
+}
+
+@views {
+  kpi "Outside Jobs Active" {
+    aggregate: "COUNT(work_id)"
+    filter: "status != 'Returned'"
+    unit: "jobs"
+  }
+  kpi "Delayed / Issue Hops" {
+    aggregate: "COUNT(work_id)"
+    filter: "status == 'Delayed_Issue'"
+    unit: "alerts"
+  }
+  kpi "Average Turnaround" {
+    aggregate: "AVG(actual_hours)"
+    filter: "actual_hours > 0"
+    unit: "hrs"
+  }
+  default_sort: "work_id desc"
+  exports: ["csv", "json"]
 }`;
 
 // =========================================================================
@@ -1823,7 +2204,7 @@ export const CL_RAW_MATERIALS_OMD = `@meta {
     show_in_table: true
   }
   field "cost_per_kg_inr" {
-    label: "Rate / kg (₹)"
+    label: "Rate / kg (â‚¹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -1960,7 +2341,7 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "po_rate_inr" {
-    label: "Rate / kg (₹)"
+    label: "Rate / kg (â‚¹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -1968,7 +2349,7 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "po_total_inr" {
-    label: "Total (₹)"
+    label: "Total (â‚¹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
@@ -2061,7 +2442,7 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
   }
   kpi "Unpaid POs" {
     aggregate: "SUM(po_total_inr)"
-    unit: "₹"
+    unit: "â‚¹"
     filter: "payment_status == 'Unpaid'"
   }
   default_sort: "po_id desc"
@@ -2127,7 +2508,7 @@ export const CL_FINISHED_GOODS_OMD = `@meta {
     show_in_table: true
   }
   field "unit_selling_price_inr" {
-    label: "Outlet Price (₹)"
+    label: "Outlet Price (â‚¹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -2244,7 +2625,7 @@ export const CL_SALES_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "unit_price_inr" {
-    label: "Price / pc (₹)"
+    label: "Price / pc (â‚¹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -2253,7 +2634,7 @@ export const CL_SALES_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "order_total_inr" {
-    label: "Total (₹)"
+    label: "Total (â‚¹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
@@ -2347,11 +2728,11 @@ export const CL_SALES_ORDERS_OMD = `@meta {
 @views {
   kpi "Cluster Sales" {
     aggregate: "SUM(order_total_inr)"
-    unit: "₹"
+    unit: "â‚¹"
   }
   kpi "Unpaid Orders" {
     aggregate: "SUM(order_total_inr)"
-    unit: "₹"
+    unit: "â‚¹"
     filter: "payment_status == 'Unpaid'"
   }
   default_sort: "order_id desc"
@@ -2428,7 +2809,7 @@ export const CL_EXPENSES_OMD = `@meta {
     show_in_table: true
   }
   field "amount_inr" {
-    label: "Amount (₹)"
+    label: "Amount (â‚¹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "dynamic"
@@ -2460,11 +2841,11 @@ export const CL_EXPENSES_OMD = `@meta {
 @views {
   kpi "Total Cluster Expenses" {
     aggregate: "SUM(amount_inr)"
-    unit: "₹"
+    unit: "â‚¹"
   }
   kpi "Unpaid Bills" {
     aggregate: "SUM(amount_inr)"
-    unit: "₹"
+    unit: "â‚¹"
     filter: "payment_status == 'Unpaid'"
   }
   default_sort: "expense_id desc"
@@ -2535,6 +2916,24 @@ export const DEFAULT_MODULES: OmdModuleRecord[] = [
     description: 'Electricity, maintenance, rent & wages with payment tracking',
     source: EXPENSES_OMD,
     updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'vendors',
+    companyId: 'apex_precision',
+    filename: 'vendors.omd',
+    title: '3rd-Party Vendors',
+    description: 'External coating, heat-treatment & testing vendor directory with SLA benchmarks',
+    source: VENDORS_OMD,
+    updatedAt: '2026-12-15T00:00:00.000Z',
+  },
+  {
+    id: 'vendor_works',
+    companyId: 'apex_precision',
+    filename: 'vendor_works.omd',
+    title: '3rd-Party Works & Handoffs',
+    description: 'Place-to-place outsourced work logs tracking turnaround & vendor delays',
+    source: VENDOR_WORKS_OMD,
+    updatedAt: '2026-12-15T00:00:00.000Z',
   },
 
   // ni-msme Artisan Clusters
@@ -2770,7 +3169,7 @@ const SEED_BATCH_LOGS: RecordData[] = [
     unit_cost_inr: 285,
     started_at: isoAgo(520),
     completed_at: isoAgo(390),
-    operator_notes: 'SS-304 M8x30 hex flange bolts — smooth cold heading run.',
+    operator_notes: 'SS-304 M8x30 hex flange bolts â€” smooth cold heading run.',
     status: 'Completed',
     created_by: 'usr_sup_a',
   },
@@ -2886,6 +3285,129 @@ const SEED_EXPENSES: RecordData[] = [
     amount_inr: 18000,
     payment_status: 'Paid',
     paid_at: isoAgo(2880),
+  },
+];
+
+const SEED_VENDORS: RecordData[] = [
+  {
+    vendor_uid: 'VND-INT-0001',
+    vendor_code: 'VND-001',
+    vendor_name: 'Shree Balaji Zinc Coaters',
+    process_specialty: 'Zinc_Coating',
+    location: 'Chakan MIDC Phase II, Plot 42',
+    contact_person: 'Suresh Pawar',
+    phone: '+91-98230-77101',
+    sla_hours: 24,
+    status: 'Active',
+  },
+  {
+    vendor_uid: 'VND-INT-0002',
+    vendor_code: 'VND-002',
+    vendor_name: 'Deccan Metallurgical Testing Lab',
+    process_specialty: 'Lab_Testing',
+    location: 'Bhosari MIDC Sector 7',
+    contact_person: 'Dr. Meera Kulkarni',
+    phone: '+91-98220-33912',
+    sla_hours: 12,
+    status: 'Active',
+  },
+  {
+    vendor_uid: 'VND-INT-0003',
+    vendor_code: 'VND-003',
+    vendor_name: 'Sahyadri Heat Treaters',
+    process_specialty: 'Heat_Treatment',
+    location: 'Pimpri Industrial Belt, Shed 9',
+    contact_person: 'Rajesh Bhosale',
+    phone: '+91-97650-11804',
+    sla_hours: 18,
+    status: 'Delayed_Flag',
+  },
+];
+
+const SEED_VENDOR_WORKS: RecordData[] = [
+  {
+    work_id: 'VW-2026-0001',
+    outlet_id: 'OUTLET-A',
+    batch_ref: 'BTH-2026-0001',
+    hop_seq: 1,
+    from_place: 'Bay A Forming (CH-01)',
+    vendor_code: 'VND-001',
+    to_place: 'Shree Balaji Zinc Coaters',
+    process_step: 'Zinc_Coating',
+    assigned_to: 'Ramesh Nair',
+    qty_sent_pcs: 4880,
+    qty_returned_pcs: 4865,
+    dispatched_at: isoAgo(1800),
+    due_at: isoAgo(360),
+    completed_at: isoAgo(570),
+    actual_hours: 20.5,
+    last_channel: 'WhatsApp',
+    last_update_note: 'Coating batch done, 9.2um clear pass. Ready for next lab hop.',
+    vendor_cost_inr: 6400,
+    status: 'Returned',
+  },
+  {
+    work_id: 'VW-2026-0002',
+    outlet_id: 'OUTLET-A',
+    batch_ref: 'BTH-2026-0001',
+    hop_seq: 2,
+    from_place: 'Shree Balaji Zinc Coaters',
+    vendor_code: 'VND-002',
+    to_place: 'Deccan Metallurgical Testing Lab',
+    process_step: 'Lab_Testing',
+    assigned_to: 'Vikram Patel',
+    qty_sent_pcs: 80,
+    qty_returned_pcs: 0,
+    dispatched_at: isoAgo(480),
+    due_at: isoAhead(240),
+    completed_at: '',
+    actual_hours: 0,
+    last_channel: 'Call',
+    last_update_note: 'Dr. Meera confirmed salt-spray chamber running; report expected evening.',
+    vendor_cost_inr: 1850,
+    status: 'In_Process',
+  },
+  {
+    work_id: 'VW-2026-0003',
+    outlet_id: 'OUTLET-A',
+    batch_ref: 'BTH-2026-0002',
+    hop_seq: 1,
+    from_place: 'Bay B Threading (TR-04)',
+    vendor_code: 'VND-003',
+    to_place: 'Sahyadri Heat Treaters',
+    process_step: 'Heat_Treatment',
+    assigned_to: 'Ramesh Nair',
+    qty_sent_pcs: 5820,
+    qty_returned_pcs: 0,
+    dispatched_at: isoAgo(1920),
+    due_at: isoAgo(840),
+    completed_at: '',
+    actual_hours: 0,
+    last_channel: 'Call',
+    last_update_note: 'Called Rajesh at 11 AM â€” furnace thermocouple tripped, delayed by 14h.',
+    vendor_cost_inr: 9200,
+    status: 'Delayed_Issue',
+  },
+  {
+    work_id: 'VW-2026-0004',
+    outlet_id: 'OUTLET-A',
+    batch_ref: 'BTH-2026-0003',
+    hop_seq: 1,
+    from_place: 'Bay A Forming (CH-01)',
+    vendor_code: 'VND-001',
+    to_place: 'Shree Balaji Zinc Coaters',
+    process_step: 'Zinc_Coating',
+    assigned_to: 'Aarav Mehta',
+    qty_sent_pcs: 3600,
+    qty_returned_pcs: 0,
+    dispatched_at: isoAgo(210),
+    due_at: isoAhead(1230),
+    completed_at: '',
+    actual_hours: 0,
+    last_channel: 'WhatsApp',
+    last_update_note: 'Suresh sent WhatsApp photo of crate unload at gate 2.',
+    vendor_cost_inr: 4900,
+    status: 'Vendor_Received',
   },
 ];
 
@@ -3183,7 +3705,7 @@ const SEED_STATIC_HISTORY: StaticChangeRecord[] = [
       },
       {
         field: 'cost_per_kg_inr',
-        label: 'Cost / kg (₹)',
+        label: 'Cost / kg (â‚¹)',
         oldValue: 268,
         newValue: 285,
       },
@@ -3209,7 +3731,7 @@ const SEED_STATIC_HISTORY: StaticChangeRecord[] = [
     changes: [
       {
         field: 'cost_per_kg_inr',
-        label: 'Rate / kg (₹)',
+        label: 'Rate / kg (â‚¹)',
         oldValue: 495,
         newValue: 460,
       },
@@ -3300,6 +3822,109 @@ const SEED_GOVERNANCE: GovernanceRequest[] = [
   },
 ];
 
+const SEED_COMMENTS: OperationalComment[] = [
+  {
+    id: 'CMT-SEED01',
+    companyId: 'apex_precision',
+    recordId: 'VW-2026-0003',
+    batchId: 'BTH-2026-0002',
+    vendorCode: 'VND-003',
+    moduleId: 'vendor_works',
+    channel: 'Call',
+    author: 'Ramesh Nair',
+    authorRole: 'floor_supervisor',
+    phaseLabel: 'Bay B Threading (TR-04) â†’ Sahyadri Heat Treaters',
+    message: 'Called Rajesh at 11 AM: furnace thermocouple tripped, holding 5,820 studs. Promised re-run tonight.',
+    severity: 'warning',
+    createdAt: isoAgo(180),
+  },
+  {
+    id: 'CMT-SEED02',
+    companyId: 'apex_precision',
+    recordId: 'VW-2026-0002',
+    batchId: 'BTH-2026-0001',
+    vendorCode: 'VND-002',
+    moduleId: 'vendor_works',
+    channel: 'Call',
+    author: 'Vikram Patel',
+    authorRole: 'owner',
+    phaseLabel: 'Shree Balaji Zinc Coaters â†’ Deccan Lab',
+    message: 'Dr. Meera confirmed salt-spray test started on 80 sample bolts; certificate by evening.',
+    severity: 'info',
+    createdAt: isoAgo(95),
+  },
+  {
+    id: 'CMT-SEED03',
+    companyId: 'apex_precision',
+    recordId: 'VW-2026-0004',
+    batchId: 'BTH-2026-0003',
+    vendorCode: 'VND-001',
+    moduleId: 'vendor_works',
+    channel: 'WhatsApp',
+    author: 'Aarav Mehta',
+    authorRole: 'admin',
+    phaseLabel: 'Bay A Forming â†’ Shree Balaji Zinc Coaters',
+    message: 'WhatsApp from Suresh: "Received 3600 M10 bolts cleanly, loading in afternoon zinc tank."',
+    severity: 'resolved',
+    createdAt: isoAgo(70),
+  },
+  {
+    id: 'CMT-SEED04',
+    companyId: 'nimsme_clusters',
+    recordId: 'CLB-2026-0001',
+    batchId: 'CLB-2026-0001',
+    moduleId: 'cl_batch_log',
+    channel: 'Floor_Note',
+    author: 'Lakshmi Devi',
+    authorRole: 'cluster_lead',
+    phaseLabel: 'Mothkur Shed A (LOOM-01) â†’ Cluster Outlet',
+    message: 'Zari border loom running smoothly; 18 sarees expected off the beam by 6 PM.',
+    severity: 'info',
+    createdAt: isoAgo(50),
+  },
+];
+
+const DEFAULT_APEX_WORKFLOW_PHASES: WorkflowPhaseTemplate[] = [
+  {
+    id: 'wf-1',
+    order: 1,
+    placeName: 'In-House Cold Forming / Threading',
+    taskTitle: 'Log batch materials & machine run',
+    assignedTo: 'Ramesh Nair',
+    assignedRole: 'floor_supervisor',
+    targetHours: 4,
+  },
+  {
+    id: 'wf-2',
+    order: 2,
+    placeName: 'Shree Balaji Zinc Coaters (3rd Party)',
+    taskTitle: 'Track dispatch, WhatsApp gate receipt & coating check-in',
+    assignedTo: 'Ramesh Nair',
+    assignedRole: 'floor_supervisor',
+    targetHours: 24,
+  },
+  {
+    id: 'wf-3',
+    order: 3,
+    placeName: 'Deccan Metallurgical Lab (3rd Party)',
+    taskTitle: 'Confirm hardness & salt-spray test report',
+    assignedTo: 'Vikram Patel',
+    assignedRole: 'owner',
+    targetHours: 12,
+  },
+  {
+    id: 'wf-4',
+    order: 4,
+    placeName: 'Plant A Return QC & Finished Goods Store',
+    taskTitle: 'Verify returned piece count & credit Finished Goods',
+    assignedTo: 'Aarav Mehta',
+    assignedRole: 'admin',
+    targetHours: 2,
+  },
+];
+
+const SEED_VERSION = 5;
+
 let activeSeedPromise: Promise<OmdModuleRecord[]> | null = null;
 
 export async function ensureDemoSeeded(forceReset = false): Promise<OmdModuleRecord[]> {
@@ -3310,22 +3935,10 @@ export async function ensureDemoSeeded(forceReset = false): Promise<OmdModuleRec
   activeSeedPromise = (async () => {
     try {
       if (!forceReset) {
+        const seedVer = await branchManager.getSeedVersion();
         const existing = await branchManager.getAllModules();
-        const isCompleteV4 =
-          existing.length >= DEFAULT_MODULES.length &&
-          existing.some((m) => m.id === 'cl_batch_log') &&
-          existing.some((m) => m.id === 'purchase_orders');
-        if (isCompleteV4) {
-          const outdated = DEFAULT_MODULES.filter(
-            (mod) =>
-              (mod.id === 'daily_batch_log' || mod.id === 'cl_batch_log') &&
-              existing.some((m) => m.id === mod.id && !m.source.includes('@sub_schema')),
-          );
-          for (const mod of outdated) {
-            const parsed = parseOmd(mod.source);
-            if (parsed.ok) await branchManager.saveModule(mod, parsed.config);
-          }
-          return outdated.length > 0 ? branchManager.getAllModules() : existing;
+        if (seedVer >= SEED_VERSION && existing.length > 0) {
+          return existing;
         }
         if (existing.length > 0) {
           await branchManager.clearAllDatabases();
@@ -3342,6 +3955,8 @@ export async function ensureDemoSeeded(forceReset = false): Promise<OmdModuleRec
         daily_batch_log: SEED_BATCH_LOGS,
         outlet_sales: SEED_OUTLET_SALES,
         expenses_ledger: SEED_EXPENSES,
+        vendors: SEED_VENDORS,
+        vendor_works: SEED_VENDOR_WORKS,
         cl_machines: SEED_CL_MACHINES,
         cl_raw_materials: SEED_CL_RAW_MATERIALS,
         cl_purchase_orders: SEED_CL_POS,
@@ -3366,6 +3981,19 @@ export async function ensureDemoSeeded(forceReset = false): Promise<OmdModuleRec
       await branchManager.seedGovernanceRequests(SEED_GOVERNANCE);
       await branchManager.seedStaticHistory(SEED_STATIC_HISTORY);
       await branchManager.seedAssetLogs(SEED_ASSET_LOGS);
+      await branchManager.seedComments(SEED_COMMENTS);
+
+      const apexLayout = await branchManager.getDashboardLayout('apex_precision');
+      await branchManager.saveDashboardLayout({
+        ...apexLayout,
+        workflowBreakdowns: {
+          ...(apexLayout.workflowBreakdowns ?? {}),
+          daily_batch_log: DEFAULT_APEX_WORKFLOW_PHASES,
+          vendor_works: DEFAULT_APEX_WORKFLOW_PHASES,
+        },
+      });
+
+      await branchManager.setSeedVersion(SEED_VERSION);
       return branchManager.getAllModules();
     } finally {
       activeSeedPromise = null;

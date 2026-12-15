@@ -25,8 +25,8 @@ import { parseOmd } from '../parser';
 import { serializeOmd } from '../serializer';
 
 describe('.omd v4 14-block parser & serializer (Apex + ni-msme Clusters)', () => {
-  it('parses all 14 seeded operational modules across both companies cleanly', () => {
-    expect(DEFAULT_MODULES).toHaveLength(14);
+  it('parses all 16 seeded operational modules across both companies cleanly', () => {
+    expect(DEFAULT_MODULES).toHaveLength(16);
     for (const mod of DEFAULT_MODULES) {
       const parsed = parseOmd(mod.source);
       expect(parsed.ok, `Failed parsing ${mod.filename}`).toBe(true);

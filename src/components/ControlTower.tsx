@@ -12,12 +12,17 @@ import {
   Eye,
   EyeOff,
   Factory,
+  GitFork,
   Hand,
+  ListChecks,
+  MessageCircle,
   PackageCheck,
+  Phone,
   Play,
   Radar,
   SlidersHorizontal,
   Truck,
+  Users,
   Wallet,
   Wrench,
 } from 'lucide-react';
@@ -29,10 +34,13 @@ import {
   DashboardLayoutConfig,
   OmdConfig,
   OmdModuleRecord,
+  OperationalComment,
 } from '../omd/types';
 import { DemoUser } from '../types/auth';
 import { parseMultiLineNotebook } from '../utils/quickCapture';
+import { computeVendorWorkAnalytics } from '../utils/vendorAnalytics';
 import { resolveZoneOrder, swapInOrder } from '../utils/zoneLayout';
+import { CommentCenter } from './CommentCenter';
 
 const TOWER_GRID_ZONES: { id: string; label: string }[] = [
   { id: 'z1', label: '1. Raw Materials & POs' },
@@ -157,6 +165,8 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
     fg: RecordData[];
     sales: RecordData[];
     expenses: RecordData[];
+    vendors: RecordData[];
+    vendorWorks: RecordData[];
   }>({
     machines: [],
     raw: [],
@@ -165,10 +175,28 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
     fg: [],
     sales: [],
     expenses: [],
+    vendors: [],
+    vendorWorks: [],
   });
   const [assetLogs, setAssetLogs] = useState<AssetHistoryEvent[]>([]);
+  const [comments, setComments] = useState<OperationalComment[]>([]);
   const [selectedAssetCode, setSelectedAssetCode] = useState<string>('');
   const [entryTab, setEntryTab] = useState<'tap_pad' | 'notebook'>('tap_pad');
+
+  // 3rd-Party Call / Free-form WhatsApp check-in & dispatch state
+  const [activeWorkCheckinId, setActiveWorkCheckinId] = useState<string>('');
+  const [checkinChannel, setCheckinChannel] = useState<'Call' | 'WhatsApp'>('Call');
+  const [checkinStatus, setCheckinStatus] = useState<string>('In_Process');
+  const [checkinNote, setCheckinNote] = useState<string>('');
+  const [checkinReturnedQty, setCheckinReturnedQty] = useState<string>('');
+  const [showNewHopForm, setShowNewHopForm] = useState(false);
+  const [newHopBatch, setNewHopBatch] = useState('');
+  const [newHopFrom, setNewHopFrom] = useState('Bay A Forming');
+  const [newHopVendor, setNewHopVendor] = useState('');
+  const [newHopStep, setNewHopStep] = useState('Zinc_Coating');
+  const [newHopQty, setNewHopQty] = useState('1000');
+  const [newHopOwner, setNewHopOwner] = useState(currentUser.name);
+  const [onlyMyTasks, setOnlyMyTasks] = useState(false);
 
   // Tap-Pad state (zero typing!)
   const [tapMachine, setTapMachine] = useState<string>('');
@@ -211,25 +239,52 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
       findCfg(isClusters ? 'expenses' : 'expenses_ledger'),
     [findCfg, isClusters],
   );
+  const vendorsRef = useMemo(() => findCfg('vendors'), [findCfg]);
+  const vendorWorksRef = useMemo(() => findCfg('vendor_works'), [findCfg]);
 
   const loadAll = useCallback(async () => {
     const readIf = async (cfg?: OmdConfig) =>
       cfg ? branchManager.readBranchSnapshot(cfg, currentUser) : [];
 
-    const [machines, raw, pos, batches, fg, sales, expenses, logs] =
-      await Promise.all([
-        readIf(machRef.cfg),
-        readIf(rawRef.cfg),
-        readIf(poRef.cfg),
-        readIf(batchRef.cfg),
-        readIf(fgRef.cfg),
-        readIf(salesRef.cfg),
-        readIf(expRef.cfg),
-        branchManager.getAssetLogs(currentUser.companyId, currentUser),
-      ]);
+    const [
+      machines,
+      raw,
+      pos,
+      batches,
+      fg,
+      sales,
+      expenses,
+      vendors,
+      vendorWorks,
+      logs,
+      loadedComments,
+    ] = await Promise.all([
+      readIf(machRef.cfg),
+      readIf(rawRef.cfg),
+      readIf(poRef.cfg),
+      readIf(batchRef.cfg),
+      readIf(fgRef.cfg),
+      readIf(salesRef.cfg),
+      readIf(expRef.cfg),
+      readIf(vendorsRef.cfg),
+      readIf(vendorWorksRef.cfg),
+      branchManager.getAssetLogs(currentUser.companyId, currentUser),
+      branchManager.getComments(currentUser.companyId),
+    ]);
 
-    setDataByRole({ machines, raw, pos, batches, fg, sales, expenses });
+    setDataByRole({
+      machines,
+      raw,
+      pos,
+      batches,
+      fg,
+      sales,
+      expenses,
+      vendors,
+      vendorWorks,
+    });
     setAssetLogs(logs);
+    setComments(loadedComments);
   }, [
     currentUser,
     machRef.cfg,
@@ -239,6 +294,8 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
     fgRef.cfg,
     salesRef.cfg,
     expRef.cfg,
+    vendorsRef.cfg,
+    vendorWorksRef.cfg,
   ]);
 
   useEffect(() => {
@@ -288,6 +345,27 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
     () => filterTenant(dataByRole.expenses),
     [dataByRole.expenses, filterTenant],
   );
+  const vendors = dataByRole.vendors;
+  const vendorWorks = useMemo(
+    () => filterTenant(dataByRole.vendorWorks),
+    [dataByRole.vendorWorks, filterTenant],
+  );
+  const vendorAnalytics = useMemo(
+    () => computeVendorWorkAnalytics(vendors, vendorWorks),
+    [vendors, vendorWorks],
+  );
+  const workflowPhases = useMemo(() => {
+    const map = towerLayout?.workflowBreakdowns ?? {};
+    const list = Object.entries(map).flatMap(([modId, phases]) =>
+      phases.map((p) => ({ ...p, modId })),
+    );
+    if (!onlyMyTasks) return list;
+    return list.filter(
+      (p) =>
+        p.assignedTo.toLowerCase().includes(currentUser.name.split(' ')[0].toLowerCase()) ||
+        p.assignedRole === currentUser.role,
+    );
+  }, [towerLayout?.workflowBreakdowns, onlyMyTasks, currentUser.name, currentUser.role]);
 
   const readyMachines = machines.filter((m) => m.status === 'Operational');
   const selectedAsset = machines.find(
@@ -1468,6 +1546,576 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
             </div>
           </form>
         )}
+      </div>
+
+      {/* 3RD-PARTY VENDOR HANDOFF ROUTE (FROM PLACE -> NEXT PLACE), CALL/WHATSAPP CHECK-IN & DELAY ANALYTICS */}
+      {(vendorWorksRef.cfg || vendorsRef.cfg) && (
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+          <div className="px-5 py-3.5 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <GitFork className="w-4 h-4 text-sky-400" />
+              <div>
+                <h3 className="text-sm font-semibold">
+                  3rd-Party Vendor Handoffs (From Place → Next Place) &amp; Turnaround Analytics
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Separate Vendor Directory &amp; Work Logs · Log Call or free-form WhatsApp updates to eliminate blind spots
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {vendorsRef.mod && (
+                <button
+                  type="button"
+                  onClick={() => onOpenModule(vendorsRef.mod!.id)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+                >
+                  <Users className="w-3 h-3 text-sky-400" />
+                  Vendors ({vendors.length})
+                </button>
+              )}
+              {vendorWorksRef.mod && (
+                <button
+                  type="button"
+                  onClick={() => onOpenModule(vendorWorksRef.mod!.id)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+                >
+                  Works Table ({vendorWorks.length})
+                </button>
+              )}
+              {vendorWorksRef.cfg && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewHopBatch(String(batches[0]?.batch_id ?? ''));
+                    setNewHopVendor(String(vendors[0]?.vendor_code ?? ''));
+                    setShowNewHopForm((p) => !p);
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-indigo-600 hover:bg-indigo-500 text-white"
+                >
+                  <Truck className="w-3.5 h-3.5" />
+                  + Dispatch Next Handoff
+                </button>
+              )}
+            </div>
+          </div>
+
+          {showNewHopForm && vendorWorksRef.cfg && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!newHopBatch || !newHopVendor) return;
+                const vObj = vendors.find((v) => String(v.vendor_code) === newHopVendor);
+                const sla = Number(vObj?.sla_hours ?? 24) || 24;
+                const existingHops = vendorWorks.filter(
+                  (w) => String(w.batch_ref) === newHopBatch,
+                );
+                const tenantVal =
+                  clusterScope !== 'ALL' ? clusterScope : 'OUTLET-A';
+                await runSafe(async () => {
+                  await branchManager.createRecordWithAutomation(
+                    vendorWorksRef.cfg!,
+                    {
+                      outlet_id: tenantVal,
+                      batch_ref: newHopBatch,
+                      hop_seq: existingHops.length + 1,
+                      from_place: newHopFrom.trim() || 'In-House Plant A',
+                      vendor_code: newHopVendor,
+                      to_place: String(vObj?.vendor_name ?? newHopVendor),
+                      process_step: newHopStep,
+                      assigned_to: newHopOwner.trim() || currentUser.name,
+                      qty_sent_pcs: Number(newHopQty) || 500,
+                      qty_returned_pcs: 0,
+                      dispatched_at: new Date().toISOString(),
+                      due_at: new Date(Date.now() + sla * 3600_000).toISOString(),
+                      last_channel: 'In_Person',
+                      last_update_note: `Dispatched from ${newHopFrom} to ${String(
+                        vObj?.vendor_name ?? newHopVendor,
+                      )}`,
+                      status: 'Dispatched',
+                    },
+                    modules,
+                    currentUser,
+                  );
+                  setShowNewHopForm(false);
+                }, `Dispatched ${newHopBatch} from ${newHopFrom} → ${String(vObj?.vendor_name ?? newHopVendor)}`);
+              }}
+              className="p-4 bg-indigo-50/60 border-b border-indigo-200 grid grid-cols-1 sm:grid-cols-6 gap-2.5 items-end"
+            >
+              <div>
+                <label className="block text-[10px] font-semibold text-slate-600 mb-1">
+                  Batch ID
+                </label>
+                <select
+                  value={newHopBatch}
+                  onChange={(e) => setNewHopBatch(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                >
+                  {batches.map((b) => (
+                    <option key={String(b.batch_id)} value={String(b.batch_id)}>
+                      {String(b.batch_id)} ({String(b.machine_code)})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-slate-600 mb-1">
+                  From Place
+                </label>
+                <input
+                  type="text"
+                  value={newHopFrom}
+                  onChange={(e) => setNewHopFrom(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                  required
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-slate-600 mb-1">
+                  Next Place (3rd-Party Vendor)
+                </label>
+                <select
+                  value={newHopVendor}
+                  onChange={(e) => setNewHopVendor(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                >
+                  {vendors.map((v) => (
+                    <option key={String(v.vendor_code)} value={String(v.vendor_code)}>
+                      {String(v.vendor_name)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-slate-600 mb-1">
+                  Process Step
+                </label>
+                <select
+                  value={newHopStep}
+                  onChange={(e) => setNewHopStep(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                >
+                  <option value="Zinc_Coating">Zinc Coating</option>
+                  <option value="Lab_Testing">Lab Testing</option>
+                  <option value="Heat_Treatment">Heat Treatment</option>
+                  <option value="Surface_Passivation">Surface Passivation</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-slate-600 mb-1">
+                  Qty Sent / Assigned To
+                </label>
+                <div className="flex gap-1">
+                  <input
+                    type="number"
+                    min="1"
+                    value={newHopQty}
+                    onChange={(e) => setNewHopQty(e.target.value)}
+                    className="w-20 px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-lg font-mono"
+                  />
+                  <input
+                    type="text"
+                    value={newHopOwner}
+                    onChange={(e) => setNewHopOwner(e.target.value)}
+                    className="flex-1 min-w-0 px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+              </div>
+              <div className="flex gap-1.5 justify-end">
+                <button
+                  type="submit"
+                  disabled={busyOp}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white"
+                >
+                  Dispatch
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowNewHopForm(false)}
+                  className="px-2.5 py-1.5 rounded-lg text-xs bg-white border border-slate-300 text-slate-600"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div className="p-5 grid grid-cols-1 xl:grid-cols-12 gap-5">
+            {/* Multi-Hop Batch Route Cards + Call/WhatsApp Check-in */}
+            <div className="xl:col-span-7 space-y-3">
+              {vendorAnalytics.hopsByBatch.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-400 border border-dashed border-slate-200 rounded-xl">
+                  No 3rd-party handoffs recorded yet. Click &quot;+ Dispatch Next Handoff&quot; above.
+                </div>
+              ) : (
+                vendorAnalytics.hopsByBatch.map((group) => (
+                  <div
+                    key={group.batchRef}
+                    className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-xs font-bold text-slate-900">
+                        Batch {group.batchRef}
+                      </span>
+                      <span className="text-[11px] text-slate-500">
+                        {group.hops.length} handoff stage(s)
+                      </span>
+                    </div>
+
+                    <div className="space-y-2">
+                      {group.hops.map((hop) => {
+                        const isCheckinOpen = activeWorkCheckinId === hop.workId;
+                        const vObj = vendors.find(
+                          (v) => String(v.vendor_code) === hop.vendorCode,
+                        );
+                        return (
+                          <div
+                            key={hop.workId}
+                            className={`p-3 rounded-xl border text-xs space-y-2 ${
+                              hop.isOverdue && hop.status !== 'Returned'
+                                ? 'bg-rose-50/80 border-rose-300'
+                                : hop.status === 'Returned'
+                                  ? 'bg-emerald-50/50 border-emerald-200'
+                                  : 'bg-white border-slate-200'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-white">
+                                  Hop {hop.hopSeq}
+                                </span>
+                                <span className="font-semibold text-slate-800">
+                                  {hop.fromPlace}
+                                </span>
+                                <ArrowRight className="w-3 h-3 text-indigo-500" />
+                                <span className="font-semibold text-indigo-700">
+                                  {hop.toPlace}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                {hop.isOverdue && hop.status !== 'Returned' && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">
+                                    +{hop.overdueHours}h DELAYED
+                                  </span>
+                                )}
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                                  {hop.status.replace(/_/g, ' ')}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                              <span>
+                                {hop.processStep.replace(/_/g, ' ')} · {hop.qtySent.toLocaleString()} pcs · Owner:{' '}
+                                <strong>{hop.assignedTo}</strong>
+                                {vObj?.phone ? ` · Tel: ${String(vObj.phone)}` : ''}
+                              </span>
+                              <span className="font-mono text-[10px] text-slate-500">
+                                Via {hop.lastChannel}
+                                {hop.actualHours > 0 ? ` · Taken: ${hop.actualHours}h` : ''}
+                              </span>
+                            </div>
+
+                            {hop.lastNote && (
+                              <p className="text-[11px] text-slate-700 bg-slate-50 px-2.5 py-1.5 rounded-lg border border-slate-100">
+                                &quot;{hop.lastNote}&quot;
+                              </p>
+                            )}
+
+                            {hop.status !== 'Returned' && vendorWorksRef.cfg && (
+                              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (isCheckinOpen) {
+                                      setActiveWorkCheckinId('');
+                                    } else {
+                                      setActiveWorkCheckinId(hop.workId);
+                                      setCheckinChannel('Call');
+                                      setCheckinStatus(
+                                        hop.status === 'Dispatched'
+                                          ? 'Vendor_Received'
+                                          : hop.status === 'Vendor_Received'
+                                            ? 'In_Process'
+                                            : 'Ready_For_Pickup',
+                                      );
+                                      setCheckinNote('');
+                                      setCheckinReturnedQty(String(hop.qtySent));
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200"
+                                >
+                                  <Phone className="w-3 h-3" />
+                                  Log Call / WhatsApp Update
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void runSafe(
+                                      () =>
+                                        branchManager
+                                          .advanceVendorWorkStage(
+                                            vendorWorksRef.cfg!,
+                                            hop.raw,
+                                            'Returned',
+                                            'Call',
+                                            'Confirmed physically returned back in-house.',
+                                            currentUser,
+                                            hop.qtySent,
+                                          )
+                                          .then(() => undefined),
+                                      `Marked ${hop.workId} returned in-house`,
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white"
+                                >
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  Mark Returned
+                                </button>
+                              </div>
+                            )}
+
+                            {isCheckinOpen && vendorWorksRef.cfg && (
+                              <div className="mt-2 p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => setCheckinChannel('Call')}
+                                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
+                                      checkinChannel === 'Call'
+                                        ? 'bg-sky-600 text-white border-sky-600'
+                                        : 'bg-white text-slate-600 border-slate-200'
+                                    }`}
+                                  >
+                                    <Phone className="w-3 h-3" />
+                                    Phone Call
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setCheckinChannel('WhatsApp')}
+                                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
+                                      checkinChannel === 'WhatsApp'
+                                        ? 'bg-emerald-600 text-white border-emerald-600'
+                                        : 'bg-white text-slate-600 border-slate-200'
+                                    }`}
+                                  >
+                                    <MessageCircle className="w-3 h-3" />
+                                    WhatsApp Message
+                                  </button>
+
+                                  <select
+                                    value={checkinStatus}
+                                    onChange={(e) => setCheckinStatus(e.target.value)}
+                                    className="px-2.5 py-1 text-[11px] bg-white border border-slate-300 rounded-lg font-medium"
+                                  >
+                                    <option value="Vendor_Received">Vendor Received</option>
+                                    <option value="In_Process">In Process (Coating / Testing)</option>
+                                    <option value="Ready_For_Pickup">Ready for Pickup</option>
+                                    <option value="Returned">Returned In-House</option>
+                                    <option value="Delayed_Issue">Delayed / Defect Issue</option>
+                                  </select>
+
+                                  {checkinStatus === 'Returned' && (
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      value={checkinReturnedQty}
+                                      onChange={(e) => setCheckinReturnedQty(e.target.value)}
+                                      placeholder="Qty returned"
+                                      className="w-24 px-2 py-1 text-[11px] bg-white border border-slate-300 rounded-lg font-mono"
+                                    />
+                                  )}
+                                </div>
+                                <div className="flex gap-2">
+                                  <input
+                                    type="text"
+                                    value={checkinNote}
+                                    onChange={(e) => setCheckinNote(e.target.value)}
+                                    placeholder="Type call outcome or paste vendor WhatsApp message (any free-form text)..."
+                                    className="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void runSafe(async () => {
+                                        await branchManager.advanceVendorWorkStage(
+                                          vendorWorksRef.cfg!,
+                                          hop.raw,
+                                          checkinStatus,
+                                          checkinChannel,
+                                          checkinNote || `${checkinChannel} update -> ${checkinStatus}`,
+                                          currentUser,
+                                          checkinStatus === 'Returned'
+                                            ? Number(checkinReturnedQty) || hop.qtySent
+                                            : undefined,
+                                        );
+                                        setActiveWorkCheckinId('');
+                                      }, `Logged ${checkinChannel} check-in on ${hop.workId} (${checkinStatus})`)
+                                    }
+                                    className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white"
+                                  >
+                                    Save Update
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            {/* Right: Vendor SLA & Delay Leaderboard */}
+            <div className="xl:col-span-5 space-y-3">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-600">
+                Who Delayed &amp; Turnaround Time by 3rd-Party Vendor
+              </h4>
+              <div className="space-y-2.5">
+                {vendorAnalytics.vendorStats.map((vs) => (
+                  <div
+                    key={vs.vendorCode}
+                    className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${
+                      vs.delayedWorks > 0
+                        ? 'bg-rose-50/60 border-rose-200'
+                        : 'bg-slate-50 border-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900">
+                        {vs.vendorName}
+                      </span>
+                      <span
+                        className={`font-mono text-[11px] font-bold px-2 py-0.5 rounded-full ${
+                          vs.delayedWorks > 0
+                            ? 'bg-rose-600 text-white'
+                            : 'bg-emerald-100 text-emerald-800'
+                        }`}
+                      >
+                        {vs.onTimePct}% On-Time
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                      <span>
+                        SLA: <strong>{vs.slaHours}h</strong> · Avg Taken:{' '}
+                        <strong>
+                          {vs.avgActualHours > 0 ? `${vs.avgActualHours}h` : 'Pending'}
+                        </strong>
+                      </span>
+                      <span>
+                        Jobs: <strong>{vs.totalWorks}</strong> · Delayed:{' '}
+                        <strong className={vs.delayedWorks > 0 ? 'text-rose-700' : ''}>
+                          {vs.delayedWorks}
+                          {vs.totalDelayHours > 0 ? ` (+${vs.totalDelayHours}h)` : ''}
+                        </strong>
+                      </span>
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500">
+                      {vs.specialty.replace(/_/g, ' ')} · Contact: {vs.phone}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODULAR TASK BREAKDOWN & LIVE COMMENT CENTER */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        <div className="xl:col-span-5 bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden flex flex-col">
+          <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ListChecks className="w-4 h-4 text-indigo-600" />
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                Modular Task Breakdown ({workflowPhases.length})
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={() => setOnlyMyTasks((p) => !p)}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+                onlyMyTasks
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              {onlyMyTasks ? 'Showing My Tasks' : 'Filter: My Tasks'}
+            </button>
+          </div>
+          <div className="p-3.5 space-y-2 max-h-80 overflow-y-auto">
+            {workflowPhases.length === 0 ? (
+              <p className="text-xs text-slate-400 text-center py-6">
+                No assigned workflow stages match your filter. Admins can customize steps in Workspace Settings.
+              </p>
+            ) : (
+              workflowPhases.map((step, idx) => (
+                <div
+                  key={`${step.modId}-${step.id}-${idx}`}
+                  className="p-3 rounded-xl border border-slate-200 bg-slate-50/60 flex items-start justify-between gap-3 text-xs"
+                >
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800">
+                        Step {step.order}
+                      </span>
+                      <span className="font-semibold text-slate-900 truncate">
+                        {step.placeName}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-600">{step.taskTitle}</p>
+                    <div className="text-[10px] text-slate-500">
+                      Assigned to <strong className="text-slate-700">{step.assignedTo}</strong> · Target {step.targetHours}h
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onOpenModule(step.modId)}
+                    className="px-2 py-1 rounded-lg text-[10px] font-semibold bg-white border border-slate-300 hover:border-indigo-400 text-indigo-700 shrink-0"
+                  >
+                    Enter Piece
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+
+        <div className="xl:col-span-7">
+          <CommentCenter
+            comments={comments}
+            recordChoices={[
+              ...vendorAnalytics.allHops.map((h) => ({
+                id: h.workId,
+                label: `${h.workId} (${h.toPlace})`,
+                batchId: h.batchRef,
+                vendorCode: h.vendorCode,
+              })),
+              ...batches.slice(0, 6).map((b) => ({
+                id: String(b.batch_id),
+                label: `${String(b.batch_id)} (${String(b.machine_code)})`,
+                batchId: String(b.batch_id),
+              })),
+            ]}
+            onPostComment={async (payload) => {
+              await branchManager.addComment({
+                companyId: currentUser.companyId,
+                moduleId: payload.vendorCode ? 'vendor_works' : 'daily_batch_log',
+                recordId: payload.recordId,
+                batchId: payload.batchId,
+                vendorCode: payload.vendorCode,
+                channel: payload.channel,
+                author: currentUser.name,
+                authorRole: currentUser.role,
+                message: payload.message,
+                severity: payload.severity,
+              });
+              await loadAll();
+            }}
+          />
+        </div>
       </div>
     </div>
   );

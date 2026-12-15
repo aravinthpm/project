@@ -12,17 +12,19 @@ import {
   AssetHistoryEvent,
   AutomationRule,
   AutomationTrigger,
+  CompanyBranding,
   CorrelationLink,
   DashboardLayoutConfig,
   FieldSchema,
   GovernanceRequest,
   OmdConfig,
   OmdModuleRecord,
+  OperationalComment,
   StaticChangeRecord,
   TenantGuard,
   WorkflowTransition,
 } from '../omd/types';
-import { CompanyId, DemoUser } from '../types/auth';
+import { COMPANIES, CompanyId, DemoUser } from '../types/auth';
 
 /**
  * Batch records keep their raw materials in the "materials" line table.
@@ -78,6 +80,8 @@ export interface TelemetryEvent {
     | 'GOVERNANCE_REQUEST'
     | 'STATIC_HISTORY'
     | 'ASSET_LOG'
+    | 'COMMENT_LOG'
+    | 'WORKSPACE_ADMIN'
     | 'SCHEMA_MIGRATION'
     | 'BULK_IMPORT'
     | 'RESET_DEMO';
@@ -121,6 +125,8 @@ class SystemCatalogDb extends Dexie {
   dashboardLayouts!: Table<DashboardLayoutConfig, string>;
   staticHistory!: Table<StaticChangeRecord, string>;
   assetLogs!: Table<AssetHistoryEvent, string>;
+  companyBranding!: Table<CompanyBranding, string>;
+  operationalComments!: Table<OperationalComment, string>;
 
   constructor() {
     super(CATALOG_DB_NAME);
@@ -132,6 +138,17 @@ class SystemCatalogDb extends Dexie {
       dashboardLayouts: 'companyId',
       staticHistory: 'id, companyId, moduleId, recordId, changedAt',
       assetLogs: 'id, companyId, assetKey, occurredAt',
+    });
+    this.version(2).stores({
+      modules: 'id, companyId, filename, updatedAt',
+      branchSchemas: 'branch',
+      governanceRequests: 'id, companyId, status, moduleId, requestedAt',
+      migrations: 'moduleId',
+      dashboardLayouts: 'companyId',
+      staticHistory: 'id, companyId, moduleId, recordId, changedAt',
+      assetLogs: 'id, companyId, assetKey, occurredAt',
+      companyBranding: 'companyId',
+      operationalComments: 'id, companyId, recordId, batchId, createdAt',
     });
   }
 }
@@ -205,6 +222,169 @@ export class BranchDatabaseManager {
 
   async deleteModule(id: string): Promise<void> {
     await this.catalogDb.modules.delete(id);
+  }
+
+  async getSeedVersion(): Promise<number> {
+    const entry = await this.catalogDb.migrations.get('__seed_version__');
+    return entry?.version ?? 0;
+  }
+
+  async setSeedVersion(version: number): Promise<void> {
+    await this.catalogDb.migrations.put({ moduleId: '__seed_version__', version });
+  }
+
+  async deleteWorkspace(
+    mod: OmdModuleRecord,
+    wipeBranchData: boolean,
+  ): Promise<void> {
+    const parsed = parseOmd(mod.source);
+    await this.catalogDb.modules.delete(mod.id);
+    await this.catalogDb.migrations.delete(mod.id);
+
+    const companyId = (mod.companyId ?? 'apex_precision') as CompanyId;
+    const layout = await this.getDashboardLayout(companyId);
+    const nextBreakdowns = { ...(layout.workflowBreakdowns ?? {}) };
+    delete nextBreakdowns[mod.id];
+    await this.saveDashboardLayout({
+      ...layout,
+      pinnedModuleIds: layout.pinnedModuleIds.filter((id) => id !== mod.id),
+      customWidgets: layout.customWidgets.filter((w) => w.moduleId !== mod.id),
+      workflowBreakdowns: nextBreakdowns,
+    });
+
+    if (wipeBranchData && parsed.ok) {
+      const branch = parsed.config.database.branch;
+      const remaining = await this.getAllModules();
+      const shared = remaining.some((m) => {
+        const p = parseOmd(m.source);
+        return p.ok && p.config.database.branch === branch;
+      });
+      if (!shared) {
+        const inst = this.branchInstances.get(branch);
+        if (inst) {
+          inst.close();
+          this.branchInstances.delete(branch);
+        }
+        await Dexie.delete(`${BRANCH_DB_PREFIX}${branch}`);
+        await this.catalogDb.branchSchemas.delete(branch);
+      }
+    }
+
+    this.emitTelemetry({
+      type: 'WORKSPACE_ADMIN',
+      branch: parsed.ok ? parsed.config.database.branch : 'system',
+      detail: `Deleted workspace "${mod.title}"${wipeBranchData ? ' + isolated branch DB' : ''}`,
+    });
+  }
+
+  async getCompanyBranding(companyId: CompanyId): Promise<CompanyBranding> {
+    const existing = await this.catalogDb.companyBranding.get(companyId);
+    if (existing) return existing;
+    const def = COMPANIES.find((c) => c.id === companyId);
+    return {
+      companyId,
+      name: def?.name ?? 'Operations OS',
+      tagline: def?.tagline ?? '',
+      badge: def?.badge ?? 'OS',
+      iconName: companyId === 'apex_precision' ? 'Factory' : 'Layers',
+    };
+  }
+
+  async saveCompanyBranding(branding: CompanyBranding): Promise<void> {
+    await this.catalogDb.companyBranding.put(branding);
+    this.emitTelemetry({
+      type: 'WORKSPACE_ADMIN',
+      branch: 'catalog',
+      detail: `Updated branding for ${branding.name} (${branding.badge})`,
+    });
+  }
+
+  async getComments(companyId: CompanyId): Promise<OperationalComment[]> {
+    const all = await this.catalogDb.operationalComments
+      .where('companyId')
+      .equals(companyId)
+      .reverse()
+      .sortBy('createdAt');
+    return all;
+  }
+
+  async addComment(
+    input: Omit<OperationalComment, 'id' | 'createdAt'> & { createdAt?: string },
+  ): Promise<OperationalComment> {
+    const entry: OperationalComment = {
+      ...input,
+      id: `CMT-${Date.now().toString(36)}-${++this.telemetrySeq}`,
+      createdAt: input.createdAt ?? new Date().toISOString(),
+    };
+    await this.catalogDb.operationalComments.put(entry);
+    this.emitTelemetry({
+      type: 'COMMENT_LOG',
+      branch: 'catalog',
+      detail: `[${entry.channel}] ${entry.recordId}: ${entry.message.slice(0, 70)}`,
+    });
+    return entry;
+  }
+
+  async seedComments(comments: OperationalComment[]): Promise<void> {
+    await this.catalogDb.operationalComments.bulkPut(comments);
+  }
+
+  async advanceVendorWorkStage(
+    config: OmdConfig,
+    workRecord: RecordData,
+    nextStatus: string,
+    channel: 'Call' | 'WhatsApp' | 'Floor_Note' | 'Manager_Reply',
+    note: string,
+    user: DemoUser,
+    returnedQtyPcs?: number,
+    nextDueAt?: string,
+  ): Promise<RecordData> {
+    const nowIso = new Date().toISOString();
+    const updated: RecordData = {
+      ...workRecord,
+      status: nextStatus,
+      last_channel: channel === 'Floor_Note' || channel === 'Manager_Reply' ? 'In_Person' : channel,
+      last_update_note: note.trim() || String(workRecord.last_update_note ?? ''),
+      last_checkin_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    if (nextStatus === 'Dispatched' && !updated.dispatched_at) {
+      updated.dispatched_at = nowIso;
+    }
+    if (nextStatus === 'Vendor_Received' && !updated.received_by_vendor_at) {
+      updated.received_by_vendor_at = nowIso;
+    }
+    if (returnedQtyPcs !== undefined && Number.isFinite(returnedQtyPcs)) {
+      updated.qty_returned_pcs = returnedQtyPcs;
+    }
+    if (nextDueAt) {
+      updated.due_at = nextDueAt;
+    }
+    if (nextStatus === 'Returned' || nextStatus === 'Completed_By_Vendor') {
+      updated.completed_at = nowIso;
+      const startMs = updated.dispatched_at ? Date.parse(String(updated.dispatched_at)) : NaN;
+      if (Number.isFinite(startMs)) {
+        updated.actual_hours =
+          Math.round(((Date.now() - startMs) / 3600_000) * 10) / 10;
+      }
+    }
+
+    const res = await this.updateRecordWithAutomation(config, updated, user);
+    await this.addComment({
+      companyId: user.companyId,
+      recordId: String(updated[config.database.primary_key] ?? ''),
+      batchId: updated.batch_ref ? String(updated.batch_ref) : undefined,
+      vendorCode: updated.vendor_code ? String(updated.vendor_code) : undefined,
+      moduleId: 'vendor_works',
+      channel,
+      author: user.name,
+      authorRole: user.role,
+      phaseLabel: `${String(updated.from_place ?? '')} → ${String(updated.to_place ?? '')} (${nextStatus})`,
+      message: note.trim() || `Moved status to ${nextStatus}`,
+      severity: nextStatus === 'Delayed_Issue' ? 'warning' : nextStatus === 'Returned' ? 'resolved' : 'info',
+    });
+    return res.savedRecord;
   }
 
   async getDashboardLayout(companyId: CompanyId): Promise<DashboardLayoutConfig> {
@@ -1646,6 +1826,8 @@ export class BranchDatabaseManager {
     await this.catalogDb.dashboardLayouts.clear();
     await this.catalogDb.staticHistory.clear();
     await this.catalogDb.assetLogs.clear();
+    await this.catalogDb.companyBranding.clear();
+    await this.catalogDb.operationalComments.clear();
     this.emitTelemetry({
       type: 'RESET_DEMO',
       branch: 'system',

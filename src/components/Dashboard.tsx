@@ -31,18 +31,23 @@ import { branchManager, summarizeSlaBreaches } from '../db/branchManager';
 import { evaluateKpi, RecordData } from '../omd/evaluator';
 import { parseOmd } from '../omd/parser';
 import {
+  CompanyBranding,
   CustomDashboardWidget,
   DashboardLayoutConfig,
   GovernanceRequest,
   OmdModuleRecord,
+  OperationalComment,
 } from '../omd/types';
 import { COMPANIES, DemoUser } from '../types/auth';
+import { computeVendorWorkAnalytics } from '../utils/vendorAnalytics';
+import { CommentCenter } from './CommentCenter';
 import { NavSection } from './Sidebar';
 
 interface DashboardProps {
   currentUser: DemoUser;
   modules: OmdModuleRecord[];
   governanceRequests: GovernanceRequest[];
+  branding?: CompanyBranding | null;
   onNavigate: (section: NavSection, moduleId?: string) => void;
   onResolveGovernance: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
 }
@@ -61,10 +66,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
   currentUser,
   modules,
   governanceRequests,
+  branding,
   onNavigate,
   onResolveGovernance,
 }) => {
   const [summaries, setSummaries] = useState<ModuleSummary[]>([]);
+  const [comments, setComments] = useState<OperationalComment[]>([]);
   const [loading, setLoading] = useState(true);
   const [editMode, setEditMode] = useState(false);
   const [layout, setLayout] = useState<DashboardLayoutConfig>({
@@ -105,6 +112,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           'kpi_inventory',
           'kpi_sales',
           'kpi_sla',
+          'alert_vendor_delay',
           'alert_po_delay',
           'alert_prod_delay',
           'alert_maint',
@@ -114,6 +122,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
           new Set([...savedLayout.cardOrder, ...defaultOrder]),
         );
         if (!cancelled) setLayout({ ...savedLayout, cardOrder: mergedOrder });
+
+        const loadedComments = await branchManager.getComments(currentUser.companyId);
+        if (!cancelled) setComments(loadedComments);
 
         const list: ModuleSummary[] = [];
         for (const mod of modules) {
@@ -225,6 +236,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
     findSummary('outlet_sales') ?? findSummary('sales_orders');
   const expSummary =
     findSummary('expenses_ledger') ?? findSummary('expenses');
+  const vendorsSummary = findSummary('vendors');
+  const vendorWorksSummary = findSummary('vendor_works');
+
+  const vendorAnalytics = computeVendorWorkAnalytics(
+    vendorsSummary?.records ?? [],
+    vendorWorksSummary?.records ?? [],
+  );
 
   const operationalMachines = (machinesSummary?.records ?? []).filter(
     (r) => r.status === 'Operational',
@@ -308,6 +326,22 @@ export const Dashboard: React.FC<DashboardProps> = ({
       sub: 'Escalations & change approvals',
       icon: <Clock className="w-4 h-4 text-rose-500" />,
       visible: true,
+    },
+    alert_vendor_delay: {
+      label: 'ALERT: 3rd-Party Vendor Delays',
+      value:
+        vendorAnalytics.overdueHops.length > 0
+          ? `${vendorAnalytics.overdueHops.length} Overdue Outside Job(s)`
+          : `${vendorAnalytics.allHops.filter((h) => h.status !== 'Returned').length} Active Vendor Hops`,
+      sub:
+        vendorAnalytics.overdueHops.length > 0
+          ? `${vendorAnalytics.overdueHops[0].toPlace} (+${vendorAnalytics.overdueHops[0].overdueHours}h late)`
+          : 'All outsourced coating/testing on track',
+      icon: <GitFork className="w-4 h-4 text-rose-600" />,
+      visible: Boolean(vendorWorksSummary),
+      isAlert: true,
+      severity: vendorAnalytics.overdueHops.length > 0 ? 'danger' : 'ok',
+      targetModuleId: vendorWorksSummary?.module.id,
     },
     alert_po_delay: {
       label: 'ALERT: Raw Material Delay',
@@ -466,7 +500,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-indigo-950 rounded-2xl p-6 text-white shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1.5">
           <div className="inline-flex items-center gap-2 text-[11px] font-mono uppercase tracking-wider text-indigo-300 bg-white/10 px-2.5 py-0.5 rounded-full">
-            <span>{company?.name}</span>
+            <span>{branding?.name ?? company?.name}</span>
             <span>·</span>
             <span>{currentUser.outletName}</span>
           </div>
@@ -681,8 +715,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   <div className="mt-2 text-lg font-bold text-slate-900 tabular-nums">
                     {kpiRes.formatted} (Threshold &gt; {w.alertThreshold ?? 0})
                   </div>
-                  <p className="mt-1 text-[11px] font-mono text-slate-500">
-                    {w.aggregate} · {modSum?.code ?? w.moduleId}
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    {modSum?.module.title ?? w.moduleId}
                   </p>
                 </div>
               );
@@ -731,12 +765,117 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       <span className="text-sm font-medium text-slate-500">{w.unit}</span>
                     )}
                   </div>
-                  <p className="mt-1 text-[11px] font-mono text-slate-400">
-                    {w.aggregate} · {modSum?.code ?? w.moduleId}
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    {modSum?.module.title ?? w.moduleId}
                   </p>
                 </div>
               );
             })}
+        </div>
+      </div>
+
+      {/* 3RD-PARTY VENDOR TURNAROUND + COMMENT & TASK CENTER */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        {vendorAnalytics.vendorStats.length > 0 && (
+          <div className="xl:col-span-6 bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+            <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <GitFork className="w-4 h-4 text-indigo-600" />
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                  3rd-Party Vendor Turnaround &amp; Delay Scorecard
+                </h3>
+              </div>
+              {vendorWorksSummary && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('module', vendorWorksSummary.module.id)}
+                  className="text-[11px] font-medium text-indigo-600 hover:underline"
+                >
+                  Open Works Log →
+                </button>
+              )}
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="bg-slate-50/70 border-b border-slate-200 text-[10px] uppercase text-slate-500">
+                    <th className="px-3.5 py-2">3rd-Party Vendor</th>
+                    <th className="px-3 py-2">SLA</th>
+                    <th className="px-3 py-2">Avg Taken</th>
+                    <th className="px-3 py-2">Delayed</th>
+                    <th className="px-3 py-2 text-right">On-Time</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {vendorAnalytics.vendorStats.map((vs) => (
+                    <tr key={vs.vendorCode} className="hover:bg-slate-50">
+                      <td className="px-3.5 py-2.5">
+                        <div className="font-semibold text-slate-800">
+                          {vs.vendorName}
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          {vs.specialty.replace(/_/g, ' ')} · {vs.activeWorks} active
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-slate-600">
+                        {vs.slaHours}h
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-slate-800">
+                        {vs.avgActualHours > 0 ? `${vs.avgActualHours}h` : '—'}
+                      </td>
+                      <td className="px-3 py-2.5">
+                        {vs.delayedWorks > 0 ? (
+                          <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 font-semibold">
+                            {vs.delayedWorks} ({vs.totalDelayHours}h late)
+                          </span>
+                        ) : (
+                          <span className="text-emerald-600 font-medium">0</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono font-semibold text-slate-800">
+                        {vs.onTimePct}%
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        <div className={vendorAnalytics.vendorStats.length > 0 ? 'xl:col-span-6' : 'xl:col-span-12'}>
+          <CommentCenter
+            comments={comments}
+            compact
+            recordChoices={[
+              ...vendorAnalytics.allHops.map((h) => ({
+                id: h.workId,
+                label: `${h.workId} (${h.toPlace})`,
+                batchId: h.batchRef,
+                vendorCode: h.vendorCode,
+              })),
+              ...(batchSummary?.records ?? []).slice(0, 5).map((b) => ({
+                id: String(b.batch_id),
+                label: `${String(b.batch_id)} (${String(b.machine_code)})`,
+                batchId: String(b.batch_id),
+              })),
+            ]}
+            onPostComment={async (payload) => {
+              await branchManager.addComment({
+                companyId: currentUser.companyId,
+                moduleId: payload.vendorCode ? 'vendor_works' : 'daily_batch_log',
+                recordId: payload.recordId,
+                batchId: payload.batchId,
+                vendorCode: payload.vendorCode,
+                channel: payload.channel,
+                author: currentUser.name,
+                authorRole: currentUser.role,
+                message: payload.message,
+                severity: payload.severity,
+              });
+              setComments(await branchManager.getComments(currentUser.companyId));
+            }}
+          />
         </div>
       </div>
 

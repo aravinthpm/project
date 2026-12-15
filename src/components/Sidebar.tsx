@@ -1,29 +1,19 @@
 import React from 'react';
 import {
-  Boxes,
-  CalendarDays,
-  Contact,
-  Cpu,
-  Database,
-  Factory,
-  FileCode2,
   FileSpreadsheet,
   GitFork,
   History,
   LayoutDashboard,
-  MessageSquareHeart,
   Monitor,
   Plus,
-  ReceiptText,
   RotateCcw,
+  Settings,
   ShieldCheck,
-  ShoppingBag,
-  Users,
-  Wallet,
 } from 'lucide-react';
 import { parseOmd } from '../omd/parser';
-import { OmdModuleRecord } from '../omd/types';
+import { CompanyBranding, OmdModuleRecord } from '../omd/types';
 import { COMPANIES, DemoUser } from '../types/auth';
+import { renderIconByName } from './WorkspaceSettingsModal';
 
 export type NavSection =
   | 'dashboard'
@@ -40,39 +30,13 @@ interface SidebarProps {
   activeSection: NavSection;
   activeModuleId: string;
   pendingGovernanceCount: number;
+  branding?: CompanyBranding | null;
   onSelectSection: (section: NavSection, moduleId?: string) => void;
   onOpenNewModule: () => void;
+  onOpenWorkspaceSettings?: (moduleId: string) => void;
+  onOpenBrandingSettings?: () => void;
   onResetDemo: () => void;
   isResetting: boolean;
-}
-
-function getModuleIcon(iconName?: string) {
-  switch (iconName) {
-    case 'Factory':
-      return Factory;
-    case 'Cpu':
-      return Cpu;
-    case 'Boxes':
-      return Boxes;
-    case 'ShoppingBag':
-      return ShoppingBag;
-    case 'CalendarDays':
-      return CalendarDays;
-    case 'Wallet':
-      return Wallet;
-    case 'Users':
-      return Users;
-    case 'MessageSquareHeart':
-      return MessageSquareHeart;
-    case 'Contact':
-      return Contact;
-    case 'FileSpreadsheet':
-      return FileSpreadsheet;
-    case 'ReceiptText':
-      return ReceiptText;
-    default:
-      return FileCode2;
-  }
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -81,8 +45,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeSection,
   activeModuleId,
   pendingGovernanceCount,
+  branding,
   onSelectSection,
   onOpenNewModule,
+  onOpenWorkspaceSettings,
+  onOpenBrandingSettings,
   onResetDemo,
   isResetting,
 }) => {
@@ -102,21 +69,41 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="px-5 py-4 border-b border-slate-800">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-indigo-500 flex items-center justify-center shadow-sm shrink-0">
-              <Database className="w-4 h-4 text-white" />
-            </div>
+            {branding?.logoUrl ? (
+              <img
+                src={branding.logoUrl}
+                alt="Logo"
+                className="w-8 h-8 rounded-lg object-cover bg-white shrink-0"
+              />
+            ) : (
+              <div className="w-8 h-8 rounded-lg bg-indigo-500 flex items-center justify-center shadow-sm shrink-0">
+                {renderIconByName(branding?.iconName ?? 'Database', 'w-4 h-4 text-white')}
+              </div>
+            )}
             <div className="min-w-0">
               <h1 className="text-sm font-semibold tracking-tight text-white truncate">
-                {company?.name ?? 'Operations OS'}
+                {branding?.name ?? company?.name ?? 'Operations OS'}
               </h1>
               <p className="text-[11px] text-slate-400 truncate">
-                {currentUser.outletName}
+                {branding?.tagline || currentUser.outletName}
               </p>
             </div>
           </div>
-          <span className="text-[10px] font-mono uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-800 text-indigo-300 border border-slate-700 shrink-0">
-            {company?.badge ?? 'OS'}
-          </span>
+          <div className="flex items-center gap-1 shrink-0">
+            <span className="text-[10px] font-mono uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-800 text-indigo-300 border border-slate-700">
+              {branding?.badge ?? company?.badge ?? 'OS'}
+            </span>
+            {currentUser.canConfigureSystem && onOpenBrandingSettings && (
+              <button
+                type="button"
+                onClick={onOpenBrandingSettings}
+                className="p-1 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+                title="Edit company logo, title & subtitle"
+              >
+                <Settings className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -198,26 +185,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
               const meta = parsed.ok ? parsed.config.meta : undefined;
               const isActive =
                 activeSection === 'module' && mod.id === activeModuleId;
-              const IconComp = getModuleIcon(meta?.icon);
               const code = meta?.code ?? mod.title.slice(0, 2).toUpperCase();
 
               return (
-                <button
+                <div
                   key={mod.id}
-                  type="button"
-                  onClick={() => onSelectSection('module', mod.id)}
-                  className={`w-full text-left px-3 py-2 rounded-xl transition-all border flex items-center justify-between gap-2 ${
+                  className={`group rounded-xl transition-all border flex items-center justify-between gap-1 ${
                     isActive
                       ? 'bg-slate-800 border-indigo-500/60 text-white shadow-sm'
                       : 'border-transparent text-slate-300 hover:bg-slate-800/50 hover:text-white'
                   }`}
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <IconComp
-                      className={`w-4 h-4 shrink-0 ${
-                        isActive ? 'text-indigo-400' : 'text-slate-400'
-                      }`}
-                    />
+                  <button
+                    type="button"
+                    onClick={() => onSelectSection('module', mod.id)}
+                    className="flex-1 min-w-0 text-left px-3 py-2 flex items-center gap-2.5"
+                  >
+                    {renderIconByName(
+                      meta?.icon,
+                      `w-4 h-4 shrink-0 ${isActive ? 'text-indigo-400' : 'text-slate-400'}`,
+                    )}
                     <div className="min-w-0">
                       <div className="text-sm font-medium truncate">
                         {meta?.title ?? mod.title}
@@ -226,11 +213,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         {meta?.category ?? (parsed.ok ? parsed.config.database.branch : '')}
                       </div>
                     </div>
+                  </button>
+                  <div className="pr-2 flex items-center gap-1 shrink-0">
+                    <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                      {code}
+                    </span>
+                    {currentUser.canConfigureSystem && onOpenWorkspaceSettings && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenWorkspaceSettings(mod.id)}
+                        className="p-1 rounded-md text-slate-500 hover:text-white hover:bg-slate-700 opacity-70 group-hover:opacity-100 transition-opacity"
+                        title="Edit workspace title, logo, shortcut, workflow or delete"
+                      >
+                        <Settings className="w-3 h-3" />
+                      </button>
+                    )}
                   </div>
-                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 shrink-0">
-                    {code}
-                  </span>
-                </button>
+                </div>
               );
             })}
           </nav>
