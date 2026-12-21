@@ -366,13 +366,19 @@ export function App() {
     const config = parsedActive.config;
     const pkVal = String(record[config.database.primary_key] ?? '');
     if (!pkVal) return;
-    const res = await branchManager.markRecordPaid(config, record, currentUser);
-    const refreshed = await branchManager.mountScreenBranch(config, currentUser);
-    setRecords(refreshed);
-    setBanner({
-      title: `Marked ${pkVal} as Paid`,
-      details: [`Settled at ${String(res.savedRecord.paid_at ?? '')}`],
-    });
+    try {
+      const res = await branchManager.markRecordPaid(config, record, currentUser);
+      setBanner({
+        title: `Marked ${pkVal} as Paid`,
+        details: [`Settled at ${String(res.savedRecord.paid_at ?? '')}`],
+      });
+    } catch (err) {
+      setBanner({
+        title: `Could not mark ${pkVal} as Paid`,
+        details: [err instanceof Error ? err.message : 'Operation failed'],
+      });
+    }
+    setRecords(await branchManager.mountScreenBranch(config, currentUser));
   };
 
   const handleDeleteRecord = async (pkValue: string) => {
@@ -963,9 +969,8 @@ export function App() {
               updatedAt: new Date().toISOString(),
             };
             await branchManager.saveModule(updatedMod, updatedConfig);
-            const curLayout =
-              dashboardLayout ??
-              (await branchManager.getDashboardLayout(currentUser.companyId));
+            // Re-read: the Control Tower / Command Center may have saved layout changes since login.
+            const curLayout = await branchManager.getDashboardLayout(currentUser.companyId);
             const nextLayout: DashboardLayoutConfig = {
               ...curLayout,
               workflowBreakdowns: {

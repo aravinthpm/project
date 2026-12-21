@@ -332,6 +332,8 @@ export interface WorkflowPhaseTemplate {
 export interface OperationalComment {
   id: string;
   companyId: string;
+  /** Outlet / cluster the note is about; absent means visible company-wide. */
+  tenantId?: string;
   recordId: string;
   batchId?: string;
   vendorCode?: string;

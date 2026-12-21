@@ -432,6 +432,7 @@ export const DataTable: React.FC<DataTableProps> = ({
 
                           {Boolean(
                             onMarkPaid &&
+                              canEdit &&
                               rec.payment_status &&
                               String(rec.payment_status) !== 'Paid',
                           ) && (

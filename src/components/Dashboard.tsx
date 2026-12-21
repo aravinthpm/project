@@ -123,7 +123,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         );
         if (!cancelled) setLayout({ ...savedLayout, cardOrder: mergedOrder });
 
-        const loadedComments = await branchManager.getComments(currentUser.companyId);
+        const loadedComments = await branchManager.getComments(currentUser.companyId, currentUser);
         if (!cancelled) setComments(loadedComments);
 
         const list: ModuleSummary[] = [];
@@ -522,6 +522,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <Radar className="w-4 h-4" />
             2D Control Tower
           </button>
+          {/* Layout is shared company-wide, so only admins may edit it. */}
+          {currentUser.canConfigureSystem && (
           <button
             type="button"
             onClick={() => setEditMode((p) => !p)}
@@ -534,6 +536,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <Pencil className="w-3.5 h-3.5" />
             {editMode ? 'Done Editing' : 'Edit Command Center'}
           </button>
+          )}
           <button
             type="button"
             onClick={() => onNavigate('visual_db')}
@@ -861,9 +864,19 @@ export const Dashboard: React.FC<DashboardProps> = ({
               })),
             ]}
             onPostComment={async (payload) => {
+              const target =
+                vendorAnalytics.allHops.find((h) => h.workId === payload.recordId)?.raw ??
+                (batchSummary?.records ?? []).find((b) => String(b.batch_id) === payload.recordId);
+              const tenantId = String(
+                target?.cluster_id ?? target?.outlet_id ??
+                  (currentUser.outletId !== 'HQ' ? currentUser.outletId : ''),
+              );
               await branchManager.addComment({
                 companyId: currentUser.companyId,
-                moduleId: payload.vendorCode ? 'vendor_works' : 'daily_batch_log',
+                tenantId: tenantId || undefined,
+                moduleId: payload.vendorCode
+                  ? (findSummary('vendor_works')?.module.id ?? 'vendor_works')
+                  : (batchSummary?.module.id ?? 'daily_batch_log'),
                 recordId: payload.recordId,
                 batchId: payload.batchId,
                 vendorCode: payload.vendorCode,
@@ -873,7 +886,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 message: payload.message,
                 severity: payload.severity,
               });
-              setComments(await branchManager.getComments(currentUser.companyId));
+              setComments(await branchManager.getComments(currentUser.companyId, currentUser));
             }}
           />
         </div>

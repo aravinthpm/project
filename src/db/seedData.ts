@@ -135,7 +135,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     show_in_table: true
   }
   field "unit_cost_inr" {
-    label: "Avg Material Rate / kg (â‚¹)"
+    label: "Avg Material Rate / kg (₹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "static"
@@ -202,7 +202,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
       show_in_table: true
     }
     field "rate_inr" {
-      label: "Rate / kg (â‚¹)"
+      label: "Rate / kg (₹)"
       db_type: "currency"
       ui_input: "currency_box"
       visible_to: ["admin", "owner"]
@@ -210,7 +210,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
       show_in_table: true
     }
     field "line_cost_inr" {
-      label: "Line Cost (â‚¹)"
+      label: "Line Cost (₹)"
       db_type: "computed_currency"
       ui_input: "live_formula_pill"
       formula: "qty_kg * rate_inr"
@@ -453,7 +453,7 @@ export const MACHINES_OMD = `@meta {
     show_in_table: true
   }
   field "hourly_power_cost_inr" {
-    label: "Power Cost / Hr (â‚¹)"
+    label: "Power Cost / Hr (₹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -616,7 +616,7 @@ export const RAW_MATERIALS_OMD = `@meta {
     show_in_table: true
   }
   field "cost_per_kg_inr" {
-    label: "Cost / kg (â‚¹)"
+    label: "Cost / kg (₹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -647,7 +647,7 @@ export const RAW_MATERIALS_OMD = `@meta {
     show_in_table: true
   }
   field "stock_value_inr" {
-    label: "Stock Valuation (â‚¹)"
+    label: "Stock Valuation (₹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
@@ -769,7 +769,7 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "po_rate_inr" {
-    label: "PO Rate / kg (â‚¹)"
+    label: "PO Rate / kg (₹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -778,7 +778,7 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "po_total_inr" {
-    label: "PO Value (â‚¹)"
+    label: "PO Value (₹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
@@ -887,7 +887,7 @@ export const PURCHASE_ORDERS_OMD = `@meta {
   }
   kpi "Unpaid PO Value" {
     aggregate: "SUM(po_total_inr)"
-    unit: "â‚¹"
+    unit: "₹"
     filter: "payment_status != 'Paid'"
   }
   kpi "Delayed Deliveries" {
@@ -950,7 +950,7 @@ export const FINISHED_GOODS_OMD = `@meta {
     show_in_table: true
   }
   field "unit_selling_price_inr" {
-    label: "Selling Price / pc (â‚¹)"
+    label: "Selling Price / pc (₹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -970,7 +970,7 @@ export const FINISHED_GOODS_OMD = `@meta {
     show_in_table: true
   }
   field "fg_valuation_inr" {
-    label: "Stock Value (â‚¹)"
+    label: "Stock Value (₹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
@@ -989,7 +989,7 @@ export const FINISHED_GOODS_OMD = `@meta {
   }
   kpi "Total FG Value" {
     aggregate: "SUM(fg_valuation_inr)"
-    unit: "â‚¹"
+    unit: "₹"
   }
   default_sort: "fg_sku asc"
   exports: ["csv", "json"]
@@ -1085,7 +1085,7 @@ export const OUTLET_SALES_OMD = `@meta {
     show_in_table: true
   }
   field "unit_price_inr" {
-    label: "Price / pc (â‚¹)"
+    label: "Price / pc (₹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -1095,7 +1095,7 @@ export const OUTLET_SALES_OMD = `@meta {
     show_in_table: true
   }
   field "order_total_inr" {
-    label: "Order Total (â‚¹)"
+    label: "Order Total (₹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
@@ -1195,11 +1195,11 @@ export const OUTLET_SALES_OMD = `@meta {
 @views {
   kpi "Total Sales Revenue" {
     aggregate: "SUM(order_total_inr)"
-    unit: "â‚¹"
+    unit: "₹"
   }
   kpi "Unpaid Receivables" {
     aggregate: "SUM(order_total_inr)"
-    unit: "â‚¹"
+    unit: "₹"
     filter: "payment_status != 'Paid'"
   }
   kpi "Bulk Orders" {
@@ -1280,7 +1280,7 @@ export const EXPENSES_OMD = `@meta {
     show_in_table: true
   }
   field "amount_inr" {
-    label: "Amount (â‚¹)"
+    label: "Amount (₹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "dynamic"
@@ -1312,11 +1312,11 @@ export const EXPENSES_OMD = `@meta {
 @views {
   kpi "Total Expenses" {
     aggregate: "SUM(amount_inr)"
-    unit: "â‚¹"
+    unit: "₹"
   }
   kpi "Unpaid Bills" {
     aggregate: "SUM(amount_inr)"
-    unit: "â‚¹"
+    unit: "₹"
     filter: "payment_status == 'Unpaid'"
   }
   default_sort: "expense_id desc"
@@ -1640,7 +1640,7 @@ export const VENDOR_WORKS_OMD = `@meta {
     show_in_table: false
   }
   field "vendor_cost_inr" {
-    label: "Job Charge (â‚¹)"
+    label: "Job Charge (₹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "dynamic"
@@ -2204,7 +2204,7 @@ export const CL_RAW_MATERIALS_OMD = `@meta {
     show_in_table: true
   }
   field "cost_per_kg_inr" {
-    label: "Rate / kg (â‚¹)"
+    label: "Rate / kg (₹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -2341,7 +2341,7 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "po_rate_inr" {
-    label: "Rate / kg (â‚¹)"
+    label: "Rate / kg (₹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -2349,7 +2349,7 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "po_total_inr" {
-    label: "Total (â‚¹)"
+    label: "Total (₹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
@@ -2442,7 +2442,7 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
   }
   kpi "Unpaid POs" {
     aggregate: "SUM(po_total_inr)"
-    unit: "â‚¹"
+    unit: "₹"
     filter: "payment_status == 'Unpaid'"
   }
   default_sort: "po_id desc"
@@ -2508,7 +2508,7 @@ export const CL_FINISHED_GOODS_OMD = `@meta {
     show_in_table: true
   }
   field "unit_selling_price_inr" {
-    label: "Outlet Price (â‚¹)"
+    label: "Outlet Price (₹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -2625,7 +2625,7 @@ export const CL_SALES_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "unit_price_inr" {
-    label: "Price / pc (â‚¹)"
+    label: "Price / pc (₹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -2634,7 +2634,7 @@ export const CL_SALES_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "order_total_inr" {
-    label: "Total (â‚¹)"
+    label: "Total (₹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
@@ -2728,11 +2728,11 @@ export const CL_SALES_ORDERS_OMD = `@meta {
 @views {
   kpi "Cluster Sales" {
     aggregate: "SUM(order_total_inr)"
-    unit: "â‚¹"
+    unit: "₹"
   }
   kpi "Unpaid Orders" {
     aggregate: "SUM(order_total_inr)"
-    unit: "â‚¹"
+    unit: "₹"
     filter: "payment_status == 'Unpaid'"
   }
   default_sort: "order_id desc"
@@ -2809,7 +2809,7 @@ export const CL_EXPENSES_OMD = `@meta {
     show_in_table: true
   }
   field "amount_inr" {
-    label: "Amount (â‚¹)"
+    label: "Amount (₹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "dynamic"
@@ -2841,11 +2841,11 @@ export const CL_EXPENSES_OMD = `@meta {
 @views {
   kpi "Total Cluster Expenses" {
     aggregate: "SUM(amount_inr)"
-    unit: "â‚¹"
+    unit: "₹"
   }
   kpi "Unpaid Bills" {
     aggregate: "SUM(amount_inr)"
-    unit: "â‚¹"
+    unit: "₹"
     filter: "payment_status == 'Unpaid'"
   }
   default_sort: "expense_id desc"
@@ -3169,7 +3169,7 @@ const SEED_BATCH_LOGS: RecordData[] = [
     unit_cost_inr: 285,
     started_at: isoAgo(520),
     completed_at: isoAgo(390),
-    operator_notes: 'SS-304 M8x30 hex flange bolts â€” smooth cold heading run.',
+    operator_notes: 'SS-304 M8x30 hex flange bolts — smooth cold heading run.',
     status: 'Completed',
     created_by: 'usr_sup_a',
   },
@@ -3384,7 +3384,7 @@ const SEED_VENDOR_WORKS: RecordData[] = [
     completed_at: '',
     actual_hours: 0,
     last_channel: 'Call',
-    last_update_note: 'Called Rajesh at 11 AM â€” furnace thermocouple tripped, delayed by 14h.',
+    last_update_note: 'Called Rajesh at 11 AM — furnace thermocouple tripped, delayed by 14h.',
     vendor_cost_inr: 9200,
     status: 'Delayed_Issue',
   },
@@ -3705,7 +3705,7 @@ const SEED_STATIC_HISTORY: StaticChangeRecord[] = [
       },
       {
         field: 'cost_per_kg_inr',
-        label: 'Cost / kg (â‚¹)',
+        label: 'Cost / kg (₹)',
         oldValue: 268,
         newValue: 285,
       },
@@ -3731,7 +3731,7 @@ const SEED_STATIC_HISTORY: StaticChangeRecord[] = [
     changes: [
       {
         field: 'cost_per_kg_inr',
-        label: 'Rate / kg (â‚¹)',
+        label: 'Rate / kg (₹)',
         oldValue: 495,
         newValue: 460,
       },
@@ -3825,6 +3825,7 @@ const SEED_GOVERNANCE: GovernanceRequest[] = [
 const SEED_COMMENTS: OperationalComment[] = [
   {
     id: 'CMT-SEED01',
+    tenantId: 'OUTLET-A',
     companyId: 'apex_precision',
     recordId: 'VW-2026-0003',
     batchId: 'BTH-2026-0002',
@@ -3833,13 +3834,14 @@ const SEED_COMMENTS: OperationalComment[] = [
     channel: 'Call',
     author: 'Ramesh Nair',
     authorRole: 'floor_supervisor',
-    phaseLabel: 'Bay B Threading (TR-04) â†’ Sahyadri Heat Treaters',
+    phaseLabel: 'Bay B Threading (TR-04) → Sahyadri Heat Treaters',
     message: 'Called Rajesh at 11 AM: furnace thermocouple tripped, holding 5,820 studs. Promised re-run tonight.',
     severity: 'warning',
     createdAt: isoAgo(180),
   },
   {
     id: 'CMT-SEED02',
+    tenantId: 'OUTLET-A',
     companyId: 'apex_precision',
     recordId: 'VW-2026-0002',
     batchId: 'BTH-2026-0001',
@@ -3848,13 +3850,14 @@ const SEED_COMMENTS: OperationalComment[] = [
     channel: 'Call',
     author: 'Vikram Patel',
     authorRole: 'owner',
-    phaseLabel: 'Shree Balaji Zinc Coaters â†’ Deccan Lab',
+    phaseLabel: 'Shree Balaji Zinc Coaters → Deccan Lab',
     message: 'Dr. Meera confirmed salt-spray test started on 80 sample bolts; certificate by evening.',
     severity: 'info',
     createdAt: isoAgo(95),
   },
   {
     id: 'CMT-SEED03',
+    tenantId: 'OUTLET-A',
     companyId: 'apex_precision',
     recordId: 'VW-2026-0004',
     batchId: 'BTH-2026-0003',
@@ -3863,13 +3866,14 @@ const SEED_COMMENTS: OperationalComment[] = [
     channel: 'WhatsApp',
     author: 'Aarav Mehta',
     authorRole: 'admin',
-    phaseLabel: 'Bay A Forming â†’ Shree Balaji Zinc Coaters',
+    phaseLabel: 'Bay A Forming → Shree Balaji Zinc Coaters',
     message: 'WhatsApp from Suresh: "Received 3600 M10 bolts cleanly, loading in afternoon zinc tank."',
     severity: 'resolved',
     createdAt: isoAgo(70),
   },
   {
     id: 'CMT-SEED04',
+    tenantId: 'MOTHKUR_HANDLOOM',
     companyId: 'nimsme_clusters',
     recordId: 'CLB-2026-0001',
     batchId: 'CLB-2026-0001',
@@ -3877,7 +3881,7 @@ const SEED_COMMENTS: OperationalComment[] = [
     channel: 'Floor_Note',
     author: 'Lakshmi Devi',
     authorRole: 'cluster_lead',
-    phaseLabel: 'Mothkur Shed A (LOOM-01) â†’ Cluster Outlet',
+    phaseLabel: 'Mothkur Shed A (LOOM-01) → Cluster Outlet',
     message: 'Zari border loom running smoothly; 18 sarees expected off the beam by 6 PM.',
     severity: 'info',
     createdAt: isoAgo(50),
@@ -3923,7 +3927,7 @@ const DEFAULT_APEX_WORKFLOW_PHASES: WorkflowPhaseTemplate[] = [
   },
 ];
 
-const SEED_VERSION = 5;
+const SEED_VERSION = 6;
 
 let activeSeedPromise: Promise<OmdModuleRecord[]> | null = null;
 
