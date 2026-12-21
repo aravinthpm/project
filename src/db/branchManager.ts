@@ -299,12 +299,16 @@ export class BranchDatabaseManager {
     });
   }
 
-  async getComments(companyId: CompanyId): Promise<OperationalComment[]> {
+  async getComments(companyId: CompanyId, user?: DemoUser): Promise<OperationalComment[]> {
     const all = await this.catalogDb.operationalComments
       .where('companyId')
       .equals(companyId)
       .reverse()
       .sortBy('createdAt');
+    // Same wall as asset logs: walled users see their own tenant's notes plus untagged ones.
+    if (user && user.role !== 'admin' && user.role !== 'owner' && user.outletId !== 'HQ') {
+      return all.filter((c) => !c.tenantId || c.tenantId === user.outletId);
+    }
     return all;
   }
 
@@ -371,8 +375,10 @@ export class BranchDatabaseManager {
     }
 
     const res = await this.updateRecordWithAutomation(config, updated, user);
+    const tenant = this.recordTenant(config, res.savedRecord);
     await this.addComment({
       companyId: user.companyId,
+      tenantId: tenant?.value,
       recordId: String(updated[config.database.primary_key] ?? ''),
       batchId: updated.batch_ref ? String(updated.batch_ref) : undefined,
       vendorCode: updated.vendor_code ? String(updated.vendor_code) : undefined,
@@ -668,6 +674,20 @@ export class BranchDatabaseManager {
     if (!guard) return true;
     const owner = String(row[guard.field] ?? '');
     return !owner || owner === guard.value;
+  }
+
+  /** @access is enforced here too, so a screen that forgets to hide a button cannot bypass it. */
+  private assertRoleAllowed(
+    config: OmdConfig,
+    user: DemoUser | undefined,
+    action: 'can_create' | 'can_edit',
+  ): void {
+    if (!user || config.access[action].includes(user.role)) return;
+    const verb = action === 'can_create' ? 'create' : 'edit';
+    throw new ConstraintError(
+      `access_${verb}`,
+      `Role "${user.role}" cannot ${verb} records in ${config.meta?.title ?? config.database.store}.`,
+    );
   }
 
   private isTenantBypassAllowed(config: OmdConfig, user?: DemoUser): boolean {
@@ -1097,6 +1117,7 @@ export class BranchDatabaseManager {
     allModules: OmdModuleRecord[],
     user?: DemoUser,
   ): Promise<SaveExecutionResult> {
+    this.assertRoleAllowed(config, user, 'can_create');
     const { branch, store, primary_key, secondary_keys } = config.database;
     const db = await this.openBranchDb(branch, store, primary_key, secondary_keys);
     const table = db.table(store);
@@ -1227,6 +1248,7 @@ export class BranchDatabaseManager {
     staticChangeReason?: string,
     moduleId?: string,
   ): Promise<SaveExecutionResult> {
+    this.assertRoleAllowed(config, user, 'can_edit');
     const { branch, store, primary_key, secondary_keys } = config.database;
     const db = await this.openBranchDb(branch, store, primary_key, secondary_keys);
     const table = db.table(store);

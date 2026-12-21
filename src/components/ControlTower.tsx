@@ -37,7 +37,7 @@ import {
   OperationalComment,
 } from '../omd/types';
 import { DemoUser } from '../types/auth';
-import { parseMultiLineNotebook } from '../utils/quickCapture';
+import { parseQuickCaptureLine } from '../utils/quickCapture';
 import { computeVendorWorkAnalytics } from '../utils/vendorAnalytics';
 import { resolveZoneOrder, swapInOrder } from '../utils/zoneLayout';
 import { CommentCenter } from './CommentCenter';
@@ -124,11 +124,32 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
 
   const zoneOrderOf = (id: string) => orderedGroup(id).indexOf(id);
 
+  // A zone exists for this role only if it may view a module the zone shows.
+  // Called at render time, after the module refs below are initialised.
+  const isZoneAvailable = (id: string): boolean => {
+    switch (id) {
+      case 'z1': return !!(rawRef.cfg || poRef.cfg);
+      case 'z2': return !!machRef.cfg;
+      case 'z3': return !!batchRef.cfg;
+      case 'z4': return !!(fgRef.cfg || salesRef.cfg);
+      case 'z5': return !!(salesRef.cfg || expRef.cfg);
+      case 'z_output': return TOWER_STACK_ZONES.some((z) => isZoneAvailable(z.id));
+      default: return false;
+    }
+  };
+  const isZoneShown = (id: string): boolean =>
+    isZoneAvailable(id) &&
+    !isZoneHidden(id) &&
+    (id !== 'z_output' || TOWER_STACK_ZONES.some((z) => isZoneShown(z.id)));
+
   // Hiding a zone must not leave a dead gap: reflow the 12-col grid over whatever is left.
-  const visibleGridZones = TOWER_GRID_ZONES.map((z) => z.id).filter((z) => !isZoneHidden(z));
   const zoneSpan = (id: string) => {
+    const visibleGridZones = TOWER_GRID_ZONES.map((z) => z.id).filter(isZoneShown);
     if (visibleGridZones.length <= 1) return 'xl:col-span-12';
-    if (visibleGridZones.length === 2) return id === 'z2' ? 'xl:col-span-7' : 'xl:col-span-5';
+    if (visibleGridZones.length === 2) {
+      if (!visibleGridZones.includes('z2')) return 'xl:col-span-6';
+      return id === 'z2' ? 'xl:col-span-7' : 'xl:col-span-5';
+    }
     return id === 'z1' ? 'xl:col-span-3' : id === 'z2' ? 'xl:col-span-5' : 'xl:col-span-4';
   };
 
@@ -212,20 +233,35 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyOp, setBusyOp] = useState(false);
 
+  // Only modules this role may view, same rule as Sidebar/Dashboard; pass anyRole for lookups.
   const findCfg = useCallback(
-    (suffix: string): { mod?: OmdModuleRecord; cfg?: OmdConfig } => {
+    (suffix: string, anyRole = false): { mod?: OmdModuleRecord; cfg?: OmdConfig } => {
       const mod = modules.find(
         (m) => m.id === suffix || m.id === `cl_${suffix}` || m.id.endsWith(suffix),
       );
       if (!mod) return {};
       const parsed = parseOmd(mod.source);
-      return parsed.ok ? { mod, cfg: parsed.config } : { mod };
+      if (!parsed.ok) return {};
+      if (!anyRole && !parsed.config.access.screen_view.includes(currentUser.role)) return {};
+      return { mod, cfg: parsed.config };
     },
-    [modules],
+    [modules, currentUser.role],
   );
+  const can = (cfg: OmdConfig | undefined, action: 'can_create' | 'can_edit') =>
+    !!cfg && cfg.access[action].includes(currentUser.role);
+  // Same checks executeWorkflowTransition enforces, so we never offer a button that can only fail.
+  const canRun = (cfg: OmdConfig | undefined, transitionName: string, rec: RecordData) =>
+    !!cfg?.workflow?.transitions.some(
+      (t) =>
+        t.name === transitionName &&
+        t.allowed_roles.includes(currentUser.role) &&
+        t.from.includes(String(rec[cfg.workflow!.state_field] ?? '')),
+    );
 
   const machRef = useMemo(() => findCfg('machines'), [findCfg]);
   const rawRef = useMemo(() => findCfg('raw_materials'), [findCfg]);
+  // Tap pad picks materials like a form lookup does, even for roles that cannot open the stock screen.
+  const rawLookupRef = useMemo(() => findCfg('raw_materials', true), [findCfg]);
   const poRef = useMemo(() => findCfg('purchase_orders'), [findCfg]);
   const batchRef = useMemo(() => findCfg('batch_log'), [findCfg]);
   const fgRef = useMemo(() => findCfg('finished_goods'), [findCfg]);
@@ -241,6 +277,9 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
   );
   const vendorsRef = useMemo(() => findCfg('vendors'), [findCfg]);
   const vendorWorksRef = useMemo(() => findCfg('vendor_works'), [findCfg]);
+
+  const canStartBatch = can(batchRef.cfg, 'can_create');
+  const stockCfg = rawRef.cfg ?? (canStartBatch ? rawLookupRef.cfg : undefined);
 
   const loadAll = useCallback(async () => {
     const readIf = async (cfg?: OmdConfig) =>
@@ -260,7 +299,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
       loadedComments,
     ] = await Promise.all([
       readIf(machRef.cfg),
-      readIf(rawRef.cfg),
+      readIf(stockCfg),
       readIf(poRef.cfg),
       readIf(batchRef.cfg),
       readIf(fgRef.cfg),
@@ -269,7 +308,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
       readIf(vendorsRef.cfg),
       readIf(vendorWorksRef.cfg),
       branchManager.getAssetLogs(currentUser.companyId, currentUser),
-      branchManager.getComments(currentUser.companyId),
+      branchManager.getComments(currentUser.companyId, currentUser),
     ]);
 
     setDataByRole({
@@ -288,7 +327,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
   }, [
     currentUser,
     machRef.cfg,
-    rawRef.cfg,
+    stockCfg,
     poRef.cfg,
     batchRef.cfg,
     fgRef.cfg,
@@ -356,16 +395,25 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
   );
   const workflowPhases = useMemo(() => {
     const map = towerLayout?.workflowBreakdowns ?? {};
-    const list = Object.entries(map).flatMap(([modId, phases]) =>
-      phases.map((p) => ({ ...p, modId })),
+    // "Enter Piece" opens the module, so skip steps whose module is gone or not viewable.
+    const viewable = new Set(
+      modules
+        .filter((m) => {
+          const parsed = parseOmd(m.source);
+          return parsed.ok && parsed.config.access.screen_view.includes(currentUser.role);
+        })
+        .map((m) => m.id),
     );
+    const list = Object.entries(map)
+      .filter(([modId]) => viewable.has(modId))
+      .flatMap(([modId, phases]) => phases.map((p) => ({ ...p, modId })));
     if (!onlyMyTasks) return list;
     return list.filter(
       (p) =>
         p.assignedTo.toLowerCase().includes(currentUser.name.split(' ')[0].toLowerCase()) ||
         p.assignedRole === currentUser.role,
     );
-  }, [towerLayout?.workflowBreakdowns, onlyMyTasks, currentUser.name, currentUser.role]);
+  }, [towerLayout?.workflowBreakdowns, onlyMyTasks, currentUser.name, currentUser.role, modules]);
 
   const readyMachines = machines.filter((m) => m.status === 'Operational');
   const selectedAsset = machines.find(
@@ -375,14 +423,22 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
     (l) => l.assetKey === selectedAssetCode,
   );
 
+  // Keep tap-pad picks valid: after a batch starts its machine is busy, and a scope
+  // switch can leave a machine/material/product from the other tenant selected.
   useEffect(() => {
-    if (!tapMachine && readyMachines.length > 0) {
-      setTapMachine(String(readyMachines[0].machine_code));
+    if (!readyMachines.some((m) => String(m.machine_code) === tapMachine)) {
+      setTapMachine(readyMachines.length > 0 ? String(readyMachines[0].machine_code) : '');
     }
-    if (!tapFg && finishedGoods.length > 0) {
-      setTapFg(String(finishedGoods[0].fg_sku));
+    if (!finishedGoods.some((fg) => String(fg.fg_sku) === tapFg)) {
+      setTapFg(finishedGoods.length > 0 ? String(finishedGoods[0].fg_sku) : '');
     }
-  }, [readyMachines, rawMaterials, finishedGoods, tapMachine, tapFg]);
+    const skus = new Set(rawMaterials.map((r) => String(r.sku_code)));
+    if (Object.keys(tapLines).some((sku) => !skus.has(sku))) {
+      setTapLines((prev) =>
+        Object.fromEntries(Object.entries(prev).filter(([sku]) => skus.has(sku))),
+      );
+    }
+  }, [readyMachines, rawMaterials, finishedGoods, tapMachine, tapFg, tapLines]);
 
   const tapMaterials = Object.entries(tapLines).map(([material_sku, qty_kg]) => ({
     material_sku,
@@ -413,7 +469,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
 
   const handleTapSubmitBatch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!batchRef.cfg || !tapMachine || tapMaterials.length === 0) return;
+    if (!canStartBatch || !batchRef.cfg || !tapMachine || tapMaterials.length === 0) return;
     const machObj = machines.find((m) => String(m.machine_code) === tapMachine);
     const tenantVal = String(
       machObj?.cluster_id ??
@@ -449,12 +505,55 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
 
   const handleNotebookBulkSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!batchRef.cfg || !notebookText.trim()) return;
-    const drafts = parseMultiLineNotebook(notebookText, batchRef.cfg);
-    if (drafts.length === 0) {
-      setActionError(
-        'Could not parse notebook lines. Include machine code & material kg (e.g. "LOOM-02 CRM-001 10kg").',
-      );
+    if (!canStartBatch || !batchRef.cfg || !notebookText.trim()) return;
+    // Check every line first and write nothing unless all pass, so a typo never
+    // half-logs a shift or lands a batch on a machine the user cannot see.
+    const lines = notebookText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const skus = new Set(rawMaterials.map((r) => String(r.sku_code)));
+    const usedOn = new Map<string, number>();
+    const problems: string[] = [];
+    const drafts: RecordData[] = [];
+    lines.forEach((line, i) => {
+      const n = i + 1;
+      const d = parseQuickCaptureLine(line, batchRef.cfg!)?.draft;
+      const code = String(d?.machine_code ?? '');
+      if (!d || !code) {
+        problems.push(`Line ${n}: no machine code found`);
+        return;
+      }
+      const mach = machines.find((m) => String(m.machine_code) === code);
+      if (!mach) {
+        problems.push(`Line ${n}: ${code} is not one of your machines`);
+        return;
+      }
+      if (mach.status !== 'Operational') {
+        problems.push(`Line ${n}: ${code} is ${String(mach.status)}, not ready`);
+        return;
+      }
+      if (usedOn.has(code)) {
+        problems.push(`Line ${n}: ${code} already used on line ${usedOn.get(code)}`);
+        return;
+      }
+      usedOn.set(code, n);
+      const lineSkus = Array.isArray(d.materials)
+        ? (d.materials as RecordData[]).map((m) => String(m.material_sku))
+        : d.material_sku && Number(d.qty_issued_kg) > 0
+          ? [String(d.material_sku)]
+          : [];
+      if (lineSkus.length === 0) {
+        problems.push(`Line ${n}: add a material and kg (e.g. "${code} ${String(rawMaterials[0]?.sku_code ?? 'RM-001')} 10kg")`);
+        return;
+      }
+      const unknown = lineSkus.filter((sku) => !skus.has(sku));
+      if (unknown.length > 0) {
+        problems.push(`Line ${n}: unknown material ${unknown.join(', ')}`);
+        return;
+      }
+      drafts.push(d);
+    });
+    if (problems.length > 0) {
+      setActionBanner(null);
+      setActionError(`Nothing logged. ${problems.join('; ')}.`);
       return;
     }
 
@@ -581,7 +680,8 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
           </div>
         )}
       </div>
-      {/* Zone customization */}
+      {/* Zone customization: company-wide layout, so admins only (same rule as workspace settings) */}
+      {currentUser.canConfigureSystem && (
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-white border border-slate-200">
         <button
           type="button"
@@ -595,9 +695,10 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
           <span className="text-[11px] text-slate-500">{hiddenZones.length} zone(s) hidden</span>
         )}
       </div>
-      {towerEditMode && (
+      )}
+      {towerEditMode && currentUser.canConfigureSystem && (
         <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3 space-y-2">
-          {[...TOWER_GRID_ZONES, ...TOWER_STACK_ZONES].map((z) => (
+          {[...TOWER_GRID_ZONES, ...TOWER_STACK_ZONES].filter((z) => isZoneAvailable(z.id)).map((z) => (
             <div
               key={z.id}
               className="flex items-center justify-between gap-3 rounded-lg bg-white px-3 py-2 border border-slate-200"
@@ -664,7 +765,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
       {/* 2D PIPELINE GRID */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
         {/* ZONE 1: INBOUND RAW MATERIALS & POs */}
-        {!isZoneHidden('z1') && (
+        {isZoneShown('z1') && (
         <div style={{ order: zoneOrderOf('z1') }} className={`${zoneSpan('z1')} bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden flex flex-col`}>
           <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -685,7 +786,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
           </div>
 
           <div className="p-4 space-y-3 flex-1 overflow-y-auto max-h-[460px]">
-            {rawMaterials.map((rm) => {
+            {rawRef.cfg && rawMaterials.map((rm) => {
               const qty = Number(rm.available_stock_kg ?? 0);
               const isLow = rm.stock_status !== 'In_Stock';
               const pct = Math.min(100, Math.round((qty / (isClusters ? 200 : 1200)) * 100));
@@ -771,7 +872,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                         ETA: {formatShortTime(po.expected_delivery_at)}
                       </div>
                       <div className="flex flex-wrap gap-1.5 pt-1">
-                        {!isReceived && (
+                        {!isReceived && canRun(poRef.cfg, receiveTr, po) && (
                           <button
                             type="button"
                             disabled={busyOp}
@@ -790,7 +891,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                             Receive &amp; Restock
                           </button>
                         )}
-                        {isUnpaid && (
+                        {isUnpaid && can(poRef.cfg, 'can_edit') && (
                           <button
                             type="button"
                             disabled={busyOp}
@@ -813,7 +914,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
         )}
 
         {/* ZONE 2: 2D SHOP FLOOR MACHINES / LOOMS */}
-        {!isZoneHidden('z2') && (
+        {isZoneShown('z2') && (
         <div style={{ order: zoneOrderOf('z2') }} className={`${zoneSpan('z2')} bg-slate-950 text-slate-100 rounded-2xl border border-slate-800 shadow-sm overflow-hidden flex flex-col`}>
           <div className="px-4 py-3 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -925,7 +1026,8 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5">
-                  {selectedAsset.status === 'Operational' && (
+                  {selectedAsset.status === 'Operational' &&
+                    canRun(machRef.cfg, isClusters ? 'start_maint' : 'send_to_pm', selectedAsset) && (
                     <button
                       type="button"
                       disabled={busyOp}
@@ -944,7 +1046,8 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                     </button>
                   )}
                   {(selectedAsset.status === 'Maintenance' ||
-                    selectedAsset.status === 'Offline') && (
+                    selectedAsset.status === 'Offline') &&
+                    canRun(machRef.cfg, isClusters ? 'finish_maint' : 'mark_operational', selectedAsset) && (
                     <button
                       type="button"
                       disabled={busyOp}
@@ -994,10 +1097,10 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
         )}
 
         {/* ZONE 3, 4 & 5: ACTIVE BATCHES, FINISHED GOODS, PAYMENTS */}
-        {!isZoneHidden('z_output') && (
+        {isZoneShown('z_output') && (
         <div style={{ order: zoneOrderOf('z_output') }} className={`${zoneSpan('z_output')} flex flex-col gap-5`}>
           {/* Zone 3: Active Batches */}
-          {!isZoneHidden('z3') && (
+          {isZoneShown('z3') && (
           <div style={{ order: zoneOrderOf('z3') }} className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -1062,6 +1165,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                         </span>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        {canRun(batchRef.cfg, completeTr, b) && (<>
                         <input
                           type="number"
                           min="1"
@@ -1094,7 +1198,8 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                         >
                           Complete &amp; Stock FG
                         </button>
-                        {!isHold && (
+                        </>)}
+                        {!isHold && canRun(batchRef.cfg, holdTr, b) && (
                           <button
                             type="button"
                             disabled={busyOp}
@@ -1125,7 +1230,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
           )}
 
           {/* Zone 4: Finished Goods & Dispatch */}
-          {!isZoneHidden('z4') && (
+          {isZoneShown('z4') && (
           <div style={{ order: zoneOrderOf('z4') }} className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -1183,7 +1288,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                         </div>
                       </div>
                       <div className="flex gap-1 shrink-0">
-                        {s.status === 'Draft' && (
+                        {s.status === 'Draft' && canRun(salesRef.cfg, dispatchTr, s) && (
                           <button
                             type="button"
                             disabled={busyOp}
@@ -1209,7 +1314,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
           )}
 
           {/* Zone 5: Money still owed, either way */}
-          {!isZoneHidden('z5') && (
+          {isZoneShown('z5') && (
           <div style={{ order: zoneOrderOf('z5') }} className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center gap-2">
               <Wallet className="w-4 h-4 text-amber-600" />
@@ -1245,16 +1350,17 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                         </div>
                       </div>
                       <div className="flex gap-1 shrink-0">
-                        {s.payment_status !== 'Paid' && (
+                        {s.payment_status !== 'Paid' && can(salesRef.cfg, 'can_edit') && (
                           <button
                             type="button"
                             disabled={busyOp}
                             onClick={() =>
                               void handleMarkPaid(salesRef.cfg, s, String(s.order_id))
                             }
-                            className="px-2 py-1 rounded bg-emerald-600 text-white text-[10px] font-semibold"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold"
                           >
-                            Paid
+                            <CreditCard className="w-3 h-3" />
+                            Mark Paid
                           </button>
                         )}
                       </div>
@@ -1278,6 +1384,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                         ₹{Number(ex.amount_inr ?? 0).toLocaleString('en-IN')} · Unpaid
                       </div>
                     </div>
+                    {can(expRef.cfg, 'can_edit') && (
                     <button
                       type="button"
                       disabled={busyOp}
@@ -1289,6 +1396,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                       <CreditCard className="w-3 h-3" />
                       Mark Paid
                     </button>
+                    )}
                   </div>
                 ))}
               {!salesOrders.some((s) => s.payment_status !== 'Paid') &&
@@ -1305,6 +1413,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
       </div>
 
       {/* DIRECT FRICTIONLESS ENTRY PANEL: GUIDED VISUAL TAP PAD + MULTI-LINE PAPER NOTEBOOK REGISTER */}
+      {canStartBatch && (
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
         <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -1547,6 +1656,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
           </form>
         )}
       </div>
+      )}
 
       {/* 3RD-PARTY VENDOR HANDOFF ROUTE (FROM PLACE -> NEXT PLACE), CALL/WHATSAPP CHECK-IN & DELAY ANALYTICS */}
       {(vendorWorksRef.cfg || vendorsRef.cfg) && (
@@ -1583,7 +1693,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                   Works Table ({vendorWorks.length})
                 </button>
               )}
-              {vendorWorksRef.cfg && (
+              {can(vendorWorksRef.cfg, 'can_create') && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1600,18 +1710,27 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
             </div>
           </div>
 
-          {showNewHopForm && vendorWorksRef.cfg && (
+          {showNewHopForm && can(vendorWorksRef.cfg, 'can_create') && (
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (!newHopBatch || !newHopVendor) return;
+                const qtySent = Number(newHopQty);
+                if (!(Number.isInteger(qtySent) && qtySent > 0)) {
+                  setActionBanner(null);
+                  setActionError('Qty sent must be a whole number above 0.');
+                  return;
+                }
                 const vObj = vendors.find((v) => String(v.vendor_code) === newHopVendor);
                 const sla = Number(vObj?.sla_hours ?? 24) || 24;
                 const existingHops = vendorWorks.filter(
                   (w) => String(w.batch_ref) === newHopBatch,
                 );
-                const tenantVal =
-                  clusterScope !== 'ALL' ? clusterScope : 'OUTLET-A';
+                // The hop belongs wherever its batch lives, not to the scope filter.
+                const batchObj = batches.find((b) => String(b.batch_id) === newHopBatch);
+                const tenantVal = String(
+                  batchObj?.outlet_id ?? (clusterScope !== 'ALL' ? clusterScope : 'OUTLET-A'),
+                );
                 await runSafe(async () => {
                   await branchManager.createRecordWithAutomation(
                     vendorWorksRef.cfg!,
@@ -1624,7 +1743,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                       to_place: String(vObj?.vendor_name ?? newHopVendor),
                       process_step: newHopStep,
                       assigned_to: newHopOwner.trim() || currentUser.name,
-                      qty_sent_pcs: Number(newHopQty) || 500,
+                      qty_sent_pcs: qtySent,
                       qty_returned_pcs: 0,
                       dispatched_at: new Date().toISOString(),
                       due_at: new Date(Date.now() + sla * 3600_000).toISOString(),
@@ -1822,7 +1941,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                               </p>
                             )}
 
-                            {hop.status !== 'Returned' && vendorWorksRef.cfg && (
+                            {hop.status !== 'Returned' && can(vendorWorksRef.cfg, 'can_edit') && (
                               <div className="flex flex-wrap items-center gap-1.5 pt-1">
                                 <button
                                   type="button"
@@ -1850,6 +1969,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={busyOp}
                                   onClick={() =>
                                     void runSafe(
                                       () =>
@@ -1875,7 +1995,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                               </div>
                             )}
 
-                            {isCheckinOpen && vendorWorksRef.cfg && (
+                            {isCheckinOpen && can(vendorWorksRef.cfg, 'can_edit') && (
                               <div className="mt-2 p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2">
                                 <div className="flex flex-wrap items-center gap-2">
                                   <button
@@ -1936,8 +2056,22 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                                   />
                                   <button
                                     type="button"
+                                    disabled={busyOp}
                                     onClick={() =>
                                       void runSafe(async () => {
+                                        // Blank means "all came back"; 0 is a real answer (all scrapped).
+                                        const returned =
+                                          checkinReturnedQty.trim() === ''
+                                            ? hop.qtySent
+                                            : Number(checkinReturnedQty);
+                                        if (
+                                          checkinStatus === 'Returned' &&
+                                          !(Number.isInteger(returned) && returned >= 0 && returned <= hop.qtySent)
+                                        ) {
+                                          throw new Error(
+                                            `Returned qty must be a whole number from 0 to ${hop.qtySent}.`,
+                                          );
+                                        }
                                         await branchManager.advanceVendorWorkStage(
                                           vendorWorksRef.cfg!,
                                           hop.raw,
@@ -1945,9 +2079,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                                           checkinChannel,
                                           checkinNote || `${checkinChannel} update -> ${checkinStatus}`,
                                           currentUser,
-                                          checkinStatus === 'Returned'
-                                            ? Number(checkinReturnedQty) || hop.qtySent
-                                            : undefined,
+                                          checkinStatus === 'Returned' ? returned : undefined,
                                         );
                                         setActiveWorkCheckinId('');
                                       }, `Logged ${checkinChannel} check-in on ${hop.workId} (${checkinStatus})`)
@@ -2085,7 +2217,11 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
 
         <div className="xl:col-span-7">
           <CommentCenter
-            comments={comments}
+            comments={
+              clusterScope === 'ALL'
+                ? comments
+                : comments.filter((c) => !c.tenantId || c.tenantId === clusterScope)
+            }
             recordChoices={[
               ...vendorAnalytics.allHops.map((h) => ({
                 id: h.workId,
@@ -2100,9 +2236,20 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
               })),
             ]}
             onPostComment={async (payload) => {
+              // A note belongs to the tenant of the batch / handoff it is about.
+              const target =
+                vendorAnalytics.allHops.find((h) => h.workId === payload.recordId)?.raw ??
+                batches.find((b) => String(b.batch_id) === payload.recordId);
+              const tenantId = String(
+                target?.cluster_id ?? target?.outlet_id ??
+                  (currentUser.outletId !== 'HQ' ? currentUser.outletId : ''),
+              );
               await branchManager.addComment({
                 companyId: currentUser.companyId,
-                moduleId: payload.vendorCode ? 'vendor_works' : 'daily_batch_log',
+                tenantId: tenantId || undefined,
+                moduleId: payload.vendorCode
+                  ? (vendorWorksRef.mod?.id ?? 'vendor_works')
+                  : (batchRef.mod?.id ?? 'daily_batch_log'),
                 recordId: payload.recordId,
                 batchId: payload.batchId,
                 vendorCode: payload.vendorCode,
