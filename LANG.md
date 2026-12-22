@@ -424,7 +424,7 @@ Knowing the order explains most "why didn't my rule fire" questions.
 10. Check unique keys, material lines and tenant references.
 11. Check constraints (`create`).
 12. Start SLA clocks.
-13. **Write**, then run the `record_created` triggers.
+13. Record which `record_created` triggers match in `_posted_triggers`, **write**, then run them.
 
 **Edit**
 
@@ -432,8 +432,9 @@ Knowing the order explains most "why didn't my rule fire" questions.
 2. Refuse any change to the state field.
 3. Apply `auto_fill`, compute, run rules, stamp, recompute.
 4. Check constraints (`update`).
-5. Archive a static-field snapshot.
-6. **Write**, then post quantity differences for triggers already fired.
+5. Refuse a change to any field a posted trigger matched on (`this.x` in its `match_key`), e.g. the machine of a running batch.
+6. Archive a static-field snapshot.
+7. **Write**, then re-post for triggers already fired: the difference for a single quantity, or old lines out and new lines in for a `for_each` table.
 
 **Transition**
 
@@ -441,7 +442,17 @@ Knowing the order explains most "why didn't my rule fire" questions.
 2. Take the `requires` values, then recompute and re-run rules.
 3. Check constraints (the transition's name).
 4. Stamp times.
-5. **Write**, log the asset event, then run the `state_changed` triggers.
+5. **Write**, log the asset event, then run the `state_changed` triggers whose `when` matches and that have **not posted for this record before** (a posting happens once per record).
+
+**Delete** (needs `can_delete`)
+
+1. Run every posted increment/decrement in reverse.
+2. A `set` hold made at creation (machine Busy) is lifted by running the module's own `state_changed` `set` trigger on the same target field, if it hasn't run yet.
+3. Delete the record.
+
+**Approve a change request**
+
+The approver needs a role in `approver_roles` and must not be the person who raised it. The patch then goes through the posted-field check, the `update` constraints and re-posting, as an edit does.
 
 Some behaviour is switched on by **store name** or **field name**:
 
@@ -457,7 +468,7 @@ Some behaviour is switched on by **store name** or **field name**:
 
 ## 7. Quick-capture line syntax
 
-This is the shop floor's "command line": the **Quick Log** box on a module's form and the Control Tower **Multi-Line Notebook Register**. One line is one record. Order does not matter, and matching ignores case.
+This is the shop floor's "command line": the **Quick Log** box on a module's form and the Control Tower **Notebook Register**. One line is one record. Order does not matter, and matching ignores case.
 
 | Applies to | You type | Becomes |
 |---|---|---|

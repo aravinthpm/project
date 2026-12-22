@@ -45,7 +45,7 @@ export const OmdEditor: React.FC<OmdEditorProps> = ({
   return (
     <div className="grid grid-cols-1 xl:grid-cols-5 gap-5">
       {/* Left: .omd Code Editor */}
-      <div className="xl:col-span-3 bg-slate-900 rounded-xl border border-slate-800 overflow-hidden shadow-sm flex flex-col">
+      <div className="xl:col-span-3 keep-dark bg-slate-900 rounded-xl border border-slate-800 overflow-hidden shadow-sm flex flex-col">
         <div className="px-4 py-3 bg-slate-950 border-b border-slate-800 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Code2 className="w-4 h-4 text-indigo-400" />

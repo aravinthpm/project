@@ -9,17 +9,13 @@ import {
   Check,
   Clock,
   Cpu,
-  Database,
   Eye,
   EyeOff,
-  Factory,
-  FileSpreadsheet,
   GitFork,
   History,
   PackageCheck,
   Pencil,
   Plus,
-  Radar,
   ShieldAlert,
   ShoppingBag,
   Trash2,
@@ -36,11 +32,9 @@ import {
   DashboardLayoutConfig,
   GovernanceRequest,
   OmdModuleRecord,
-  OperationalComment,
 } from '../omd/types';
 import { COMPANIES, DemoUser } from '../types/auth';
 import { computeVendorWorkAnalytics } from '../utils/vendorAnalytics';
-import { CommentCenter } from './CommentCenter';
 import { NavSection } from './Sidebar';
 
 interface DashboardProps {
@@ -54,11 +48,7 @@ interface DashboardProps {
 
 interface ModuleSummary {
   module: OmdModuleRecord;
-  code: string;
-  branch: string;
-  recordCount: number;
   slaBreaches: number;
-  primaryKpi?: { label: string; value: string; unit?: string };
   records: RecordData[];
 }
 
@@ -71,8 +61,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onResolveGovernance,
 }) => {
   const [summaries, setSummaries] = useState<ModuleSummary[]>([]);
-  const [comments, setComments] = useState<OperationalComment[]>([]);
-  const [loading, setLoading] = useState(true);
   const [editMode, setEditMode] = useState(false);
   const [layout, setLayout] = useState<DashboardLayoutConfig>({
     companyId: currentUser.companyId,
@@ -103,65 +91,44 @@ export const Dashboard: React.FC<DashboardProps> = ({
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      setLoading(true);
-      try {
-        const savedLayout = await branchManager.getDashboardLayout(currentUser.companyId);
-        // Ensure alert cards exist in cardOrder
-        const defaultOrder = [
-          'kpi_fleet',
-          'kpi_inventory',
-          'kpi_sales',
-          'kpi_sla',
-          'alert_vendor_delay',
-          'alert_po_delay',
-          'alert_prod_delay',
-          'alert_maint',
-          'alert_unpaid',
-        ];
-        const mergedOrder = Array.from(
-          new Set([...savedLayout.cardOrder, ...defaultOrder]),
-        );
-        if (!cancelled) setLayout({ ...savedLayout, cardOrder: mergedOrder });
+      const savedLayout = await branchManager.getDashboardLayout(currentUser.companyId);
+      // Ensure alert cards exist in cardOrder
+      const defaultOrder = [
+        'kpi_fleet',
+        'kpi_inventory',
+        'kpi_sales',
+        'kpi_sla',
+        'alert_vendor_delay',
+        'alert_po_delay',
+        'alert_prod_delay',
+        'alert_maint',
+        'alert_unpaid',
+      ];
+      const mergedOrder = Array.from(
+        new Set([...savedLayout.cardOrder, ...defaultOrder]),
+      );
+      if (!cancelled) setLayout({ ...savedLayout, cardOrder: mergedOrder });
 
-        const loadedComments = await branchManager.getComments(currentUser.companyId, currentUser);
-        if (!cancelled) setComments(loadedComments);
+      const list: ModuleSummary[] = [];
+      for (const mod of modules) {
+        const parsed = parseOmd(mod.source);
+        if (!parsed.ok) continue;
+        const cfg = parsed.config;
+        if (!cfg.access.screen_view.includes(currentUser.role)) continue;
 
-        const list: ModuleSummary[] = [];
-        for (const mod of modules) {
-          const parsed = parseOmd(mod.source);
-          if (!parsed.ok) continue;
-          const cfg = parsed.config;
-          if (!cfg.access.screen_view.includes(currentUser.role)) continue;
-
-          let rows: RecordData[] = [];
-          try {
-            rows = await branchManager.readBranchSnapshot(cfg, currentUser);
-          } catch {
-            rows = [];
-          }
-          const firstKpi = cfg.views[0];
-          const kpiVal = firstKpi ? evaluateKpi(firstKpi, rows) : undefined;
-          list.push({
-            module: mod,
-            code: cfg.meta?.code ?? mod.title.slice(0, 2).toUpperCase(),
-            branch: cfg.database.branch,
-            recordCount: rows.length,
-            slaBreaches: summarizeSlaBreaches(cfg, rows),
-            primaryKpi:
-              firstKpi && kpiVal
-                ? { label: firstKpi.title, value: kpiVal.formatted, unit: firstKpi.unit }
-                : undefined,
-            records: rows,
-          });
+        let rows: RecordData[] = [];
+        try {
+          rows = await branchManager.readBranchSnapshot(cfg, currentUser);
+        } catch {
+          rows = [];
         }
-        if (!cancelled) {
-          setSummaries(list);
-          if (list.length > 0 && !list.some((s) => s.module.id === widgetModId)) {
-            setWidgetModId(list[0].module.id);
-          }
+        list.push({ module: mod, slaBreaches: summarizeSlaBreaches(cfg, rows), records: rows });
+      }
+      if (!cancelled) {
+        setSummaries(list);
+        if (list.length > 0 && !list.some((s) => s.module.id === widgetModId)) {
+          setWidgetModId(list[0].module.id);
         }
-      } finally {
-        if (!cancelled) setLoading(false);
       }
     };
     void load();
@@ -304,7 +271,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
     kpi_inventory: {
       label: 'Raw Material Health',
       value: `${lowStockItems.length} low-stock SKUs`,
-      sub: `${rawSummary?.recordCount ?? 0} tracked raw materials`,
+      sub: `${rawSummary?.records.length ?? 0} tracked raw materials`,
       icon: <PackageCheck className="w-4 h-4 text-amber-500" />,
       visible: Boolean(rawSummary),
       targetModuleId: rawSummary?.module.id,
@@ -497,7 +464,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   return (
     <div className="space-y-6">
       {/* Banner */}
-      <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-indigo-950 rounded-2xl p-6 text-white shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      <div className="keep-dark bg-gradient-to-r from-slate-900 via-slate-800 to-indigo-950 rounded-2xl p-6 text-white shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1.5">
           <div className="inline-flex items-center gap-2 text-[11px] font-mono uppercase tracking-wider text-indigo-300 bg-white/10 px-2.5 py-0.5 rounded-full">
             <span>{branding?.name ?? company?.name}</span>
@@ -505,23 +472,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <span>{currentUser.outletName}</span>
           </div>
           <h2 className="text-xl font-bold tracking-tight">
-            Editable Operational Command Center
+            Command Center
           </h2>
           <p className="text-xs text-slate-300 max-w-2xl">
-            Real-time alerts for delayed POs, production holds, machine downtime &amp;
-            unpaid dues. Launch the 2D Control Tower for visual floor entry.
+            What needs attention now: late POs and vendor jobs, QC holds, machines down,
+            unpaid dues and changes waiting for approval.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => onNavigate('control_tower')}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-sm transition-colors"
-          >
-            <Radar className="w-4 h-4" />
-            2D Control Tower
-          </button>
           {/* Layout is shared company-wide, so only admins may edit it. */}
           {currentUser.canConfigureSystem && (
           <button
@@ -537,22 +496,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
             {editMode ? 'Done Editing' : 'Edit Command Center'}
           </button>
           )}
-          <button
-            type="button"
-            onClick={() => onNavigate('visual_db')}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium bg-white/10 hover:bg-white/20 text-white border border-white/15 transition-colors"
-          >
-            <GitFork className="w-3.5 h-3.5 text-indigo-300" />
-            Visual DB Flow
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('import_export')}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium bg-indigo-500 hover:bg-indigo-400 text-white shadow-sm transition-colors"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5" />
-            Excel-to-.omd
-          </button>
         </div>
       </div>
 
@@ -774,185 +717,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 </div>
               );
             })}
-        </div>
-      </div>
-
-      {/* 3RD-PARTY VENDOR TURNAROUND + COMMENT & TASK CENTER */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
-        {vendorAnalytics.vendorStats.length > 0 && (
-          <div className="xl:col-span-6 bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-            <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <GitFork className="w-4 h-4 text-indigo-600" />
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
-                  3rd-Party Vendor Turnaround &amp; Delay Scorecard
-                </h3>
-              </div>
-              {vendorWorksSummary && (
-                <button
-                  type="button"
-                  onClick={() => onNavigate('module', vendorWorksSummary.module.id)}
-                  className="text-[11px] font-medium text-indigo-600 hover:underline"
-                >
-                  Open Works Log →
-                </button>
-              )}
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead>
-                  <tr className="bg-slate-50/70 border-b border-slate-200 text-[10px] uppercase text-slate-500">
-                    <th className="px-3.5 py-2">3rd-Party Vendor</th>
-                    <th className="px-3 py-2">SLA</th>
-                    <th className="px-3 py-2">Avg Taken</th>
-                    <th className="px-3 py-2">Delayed</th>
-                    <th className="px-3 py-2 text-right">On-Time</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {vendorAnalytics.vendorStats.map((vs) => (
-                    <tr key={vs.vendorCode} className="hover:bg-slate-50">
-                      <td className="px-3.5 py-2.5">
-                        <div className="font-semibold text-slate-800">
-                          {vs.vendorName}
-                        </div>
-                        <div className="text-[10px] text-slate-400">
-                          {vs.specialty.replace(/_/g, ' ')} · {vs.activeWorks} active
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-slate-600">
-                        {vs.slaHours}h
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-slate-800">
-                        {vs.avgActualHours > 0 ? `${vs.avgActualHours}h` : '—'}
-                      </td>
-                      <td className="px-3 py-2.5">
-                        {vs.delayedWorks > 0 ? (
-                          <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 font-semibold">
-                            {vs.delayedWorks} ({vs.totalDelayHours}h late)
-                          </span>
-                        ) : (
-                          <span className="text-emerald-600 font-medium">0</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono font-semibold text-slate-800">
-                        {vs.onTimePct}%
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        <div className={vendorAnalytics.vendorStats.length > 0 ? 'xl:col-span-6' : 'xl:col-span-12'}>
-          <CommentCenter
-            comments={comments}
-            compact
-            recordChoices={[
-              ...vendorAnalytics.allHops.map((h) => ({
-                id: h.workId,
-                label: `${h.workId} (${h.toPlace})`,
-                batchId: h.batchRef,
-                vendorCode: h.vendorCode,
-              })),
-              ...(batchSummary?.records ?? []).slice(0, 5).map((b) => ({
-                id: String(b.batch_id),
-                label: `${String(b.batch_id)} (${String(b.machine_code)})`,
-                batchId: String(b.batch_id),
-              })),
-            ]}
-            onPostComment={async (payload) => {
-              const target =
-                vendorAnalytics.allHops.find((h) => h.workId === payload.recordId)?.raw ??
-                (batchSummary?.records ?? []).find((b) => String(b.batch_id) === payload.recordId);
-              const tenantId = String(
-                target?.cluster_id ?? target?.outlet_id ??
-                  (currentUser.outletId !== 'HQ' ? currentUser.outletId : ''),
-              );
-              await branchManager.addComment({
-                companyId: currentUser.companyId,
-                tenantId: tenantId || undefined,
-                moduleId: payload.vendorCode
-                  ? (findSummary('vendor_works')?.module.id ?? 'vendor_works')
-                  : (batchSummary?.module.id ?? 'daily_batch_log'),
-                recordId: payload.recordId,
-                batchId: payload.batchId,
-                vendorCode: payload.vendorCode,
-                channel: payload.channel,
-                author: currentUser.name,
-                authorRole: currentUser.role,
-                message: payload.message,
-                severity: payload.severity,
-              });
-              setComments(await branchManager.getComments(currentUser.companyId, currentUser));
-            }}
-          />
-        </div>
-      </div>
-
-      {/* Workspaces Grid */}
-      <div>
-        <div className="flex items-center justify-between mb-3">
-          <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-2">
-            <Factory className="w-4 h-4 text-indigo-600" />
-            Operational Ledgers &amp; Isolated Branches
-          </h3>
-          <span className="text-xs text-slate-500">
-            {loading ? 'Refreshing...' : `${summaries.length} accessible workspaces`}
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {summaries.map((s) => {
-            const parsed = parseOmd(s.module.source);
-            return (
-              <div
-                key={s.module.id}
-                className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs hover:border-indigo-300 transition-colors flex flex-col justify-between gap-3"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-white">
-                        {s.code}
-                      </span>
-                      <h4 className="text-sm font-semibold text-slate-900 truncate">
-                        {parsed.ok ? parsed.config.meta?.title ?? s.module.title : s.module.title}
-                      </h4>
-                    </div>
-                    <p className="text-[11px] text-slate-500 line-clamp-2">
-                      {s.module.description}
-                    </p>
-                  </div>
-                  <span className="inline-flex items-center gap-1 font-mono text-[10px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 shrink-0">
-                    <Database className="w-2.5 h-2.5" />
-                    {s.branch}
-                  </span>
-                </div>
-
-                <div className="flex items-center justify-between pt-2.5 border-t border-slate-100 text-xs">
-                  <span className="text-slate-600">
-                    <strong className="text-slate-900">{s.recordCount}</strong> rows
-                    {s.primaryKpi && (
-                      <span className="ml-2 text-slate-500">
-                        · {s.primaryKpi.value} {s.primaryKpi.unit ?? ''}
-                      </span>
-                    )}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('module', s.module.id)}
-                    className="inline-flex items-center gap-1 font-semibold text-indigo-600 hover:text-indigo-700"
-                  >
-                    Open
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            );
-          })}
         </div>
       </div>
 

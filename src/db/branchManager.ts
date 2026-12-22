@@ -65,6 +65,10 @@ export function describeMaterials(record: RecordData): string {
   return `${String(record.material_sku ?? '')} ${String(record.qty_issued_kg ?? '')}kg`;
 }
 
+function invertTrigger(t: AutomationTrigger): AutomationTrigger {
+  return { ...t, action: t.action === 'increment' ? 'decrement' : 'increment' };
+}
+
 export interface TelemetryEvent {
   id: string;
   timestamp: string;
@@ -180,6 +184,12 @@ export class BranchDatabaseManager {
 
   getTelemetry(): TelemetryEvent[] {
     return this.telemetry;
+  }
+
+  /** The activity feed names records and values, so it doesn't outlive the user who caused it. */
+  clearTelemetry(): void {
+    this.telemetry = [];
+    this.telemetryListeners.forEach((fn) => fn());
   }
 
   getActiveBranch(): string | null {
@@ -680,10 +690,10 @@ export class BranchDatabaseManager {
   private assertRoleAllowed(
     config: OmdConfig,
     user: DemoUser | undefined,
-    action: 'can_create' | 'can_edit',
+    action: 'can_create' | 'can_edit' | 'can_delete',
   ): void {
     if (!user || config.access[action].includes(user.role)) return;
-    const verb = action === 'can_create' ? 'create' : 'edit';
+    const verb = action.slice(4);
     throw new ConstraintError(
       `access_${verb}`,
       `Role "${user.role}" cannot ${verb} records in ${config.meta?.title ?? config.database.store}.`,
@@ -1220,6 +1230,15 @@ export class BranchDatabaseManager {
     await this.assertConstraints(config, record, user, 'create');
     this.syncSlaTimers(config, record);
 
+    const firing = config.automations.filter(
+      (item): item is AutomationTrigger =>
+        item.kind === 'trigger' &&
+        item.on === 'record_created' &&
+        (!item.when || evaluateFilter(item.when, record, record, user)),
+    );
+    // Set even when empty, so a cloned draft can't carry another record's postings.
+    record._posted_triggers = firing.map((t) => t.name);
+
     await table.put(record);
     this.emitTelemetry({
       type: 'WRITE_RECORD',
@@ -1244,19 +1263,15 @@ export class BranchDatabaseManager {
     }
 
     const executedTriggers: string[] = [];
-    for (const item of config.automations) {
-      if (item.kind === 'trigger' && item.on === 'record_created') {
-        if (!item.when || evaluateFilter(item.when, record, record, user)) {
-          const summary = await this.runTrigger(
-            item,
-            record,
-            allModules,
-            user,
-            this.recordTenant(config, record),
-          );
-          if (summary) executedTriggers.push(summary);
-        }
-      }
+    for (const item of firing) {
+      const summary = await this.runTrigger(
+        item,
+        record,
+        allModules,
+        user,
+        this.recordTenant(config, record),
+      );
+      if (summary) executedTriggers.push(summary);
     }
 
     return { savedRecord: record, appliedRules, executedTriggers };
@@ -1326,6 +1341,7 @@ export class BranchDatabaseManager {
     this.assertMaterialLines(config, record);
     await this.assertReferencesWithinTenant(config, record, user);
     await this.assertConstraints(config, record, user, 'update');
+    if (original) this.assertPostedKeysUnchanged(config, original, record, user);
     this.syncSlaTimers(config, record);
 
     // Preserve immutable old record snapshot if any tier: "static" attribute changed!
@@ -1483,16 +1499,16 @@ export class BranchDatabaseManager {
 
     this.syncSlaTimers(config, updated);
 
+    const prev = this.postedTriggers(config, record, user).map((t) => t.name);
+    // A posting happens once per record, even if the record re-enters the state.
     const firing = config.automations.filter(
       (item): item is AutomationTrigger =>
         item.kind === 'trigger' &&
         item.on === 'state_changed' &&
+        !prev.includes(item.name) &&
         (!item.when || evaluateFilter(item.when, updated, updated, user)),
     );
-    if (firing.length) {
-      const prev = Array.isArray(record._posted_triggers) ? (record._posted_triggers as string[]) : [];
-      updated._posted_triggers = [...new Set([...prev, ...firing.map((t) => t.name)])];
-    }
+    updated._posted_triggers = [...prev, ...firing.map((t) => t.name)];
 
     const { branch, store, primary_key, secondary_keys } = config.database;
     const db = await this.openBranchDb(branch, store, primary_key, secondary_keys);
@@ -1677,6 +1693,19 @@ export class BranchDatabaseManager {
   ): Promise<void> {
     const req = await this.catalogDb.governanceRequests.get(requestId);
     if (!req || req.status !== 'pending') return;
+    const mod = allModules.find((m) => m.id === req.moduleId);
+    const parsed = mod ? parseOmd(mod.source) : null;
+    const approvers = parsed?.ok ? parsed.config.governance?.approver_roles : undefined;
+    if (approvers && !approvers.includes(reviewer.role)) {
+      throw new ConstraintError('governance_role', `Role "${reviewer.role}" cannot review ${req.id}.`);
+    }
+    // Maker-checker: the person who asked for a change can't approve it.
+    if (decision === 'approved' && req.requestedBy === reviewer.name) {
+      throw new ConstraintError(
+        'governance_self',
+        `You raised ${req.id}; another approver (${approvers?.join(' / ') ?? 'admin'}) must approve it.`,
+      );
+    }
 
     if (decision === 'approved') {
       const db = await this.openBranchDb(req.branch, req.store, req.primaryKey);
@@ -1688,8 +1717,6 @@ export class BranchDatabaseManager {
           ...req.proposedPatch,
           updated_at: new Date().toISOString(),
         };
-        const mod = allModules.find((m) => m.id === req.moduleId);
-        const parsed = mod ? parseOmd(mod.source) : null;
         if (parsed && parsed.ok) {
           updated = normalizeMaterialLines(parsed.config, updated);
           updated = computeRecordFields(
@@ -1697,6 +1724,8 @@ export class BranchDatabaseManager {
             updated,
             parsed.config.sub_schemas,
           );
+          this.assertPostedKeysUnchanged(parsed.config, existing, updated, reviewer);
+          await this.assertConstraints(parsed.config, updated, reviewer, 'update');
         }
         await table.put(updated);
         if (parsed && parsed.ok) {
@@ -1731,16 +1760,21 @@ export class BranchDatabaseManager {
     allModules: OmdModuleRecord[],
     user?: DemoUser,
   ): Promise<void> {
-    for (const item of config.automations) {
-      if (item.kind !== 'trigger' || item.on !== 'state_changed' || item.for_each) continue;
+    for (const item of this.postedTriggers(config, before, user)) {
       if (item.action !== 'increment' && item.action !== 'decrement') continue;
-      const field = /^\s*this\.([a-zA-Z0-9_]+)\s*$/.exec(item.by_value)?.[1];
-      if (!field) continue;
-      const posted = Array.isArray(after._posted_triggers)
-        ? (after._posted_triggers as string[]).includes(item.name)
-        : !item.when || evaluateFilter(item.when, after, after, user); // records seeded before tracking
-      if (!posted) continue;
-      const delta = Number(after[field] ?? 0) - Number(before[field] ?? 0);
+      if (item.for_each) {
+        // Line tables (materials issued): undo the old lines, post the new ones.
+        const same =
+          JSON.stringify(before[item.for_each] ?? []) ===
+          JSON.stringify(after[item.for_each] ?? []);
+        if (same) continue;
+        await this.runTrigger(invertTrigger(item), before, allModules, user, this.recordTenant(config, before));
+        await this.runTrigger(item, after, allModules, user, this.recordTenant(config, after));
+        continue;
+      }
+      const delta =
+        Number(evaluateExpression(item.by_value, after, after) ?? 0) -
+        Number(evaluateExpression(item.by_value, before, before) ?? 0);
       if (!Number.isFinite(delta) || delta === 0) continue;
       await this.executeTrigger(
         { ...item, by_value: String(delta) },
@@ -1752,11 +1786,73 @@ export class BranchDatabaseManager {
     }
   }
 
+  /** Triggers that have already changed another branch for this record. */
+  private postedTriggers(config: OmdConfig, rec: RecordData, user?: DemoUser): AutomationTrigger[] {
+    const posted = Array.isArray(rec._posted_triggers) ? (rec._posted_triggers as string[]) : null;
+    return config.automations.filter(
+      (t): t is AutomationTrigger =>
+        t.kind === 'trigger' &&
+        (posted
+          ? posted.includes(t.name)
+          : !t.when || evaluateFilter(t.when, rec, rec, user)), // records seeded before tracking
+    );
+  }
+
+  /** A field a posted trigger used to find its target (machine, SKU) can't move to another target. */
+  private assertPostedKeysUnchanged(
+    config: OmdConfig,
+    before: RecordData,
+    after: RecordData,
+    user?: DemoUser,
+  ): void {
+    for (const t of this.postedTriggers(config, before, user)) {
+      if (t.for_each) continue; // line tables are re-posted instead
+      for (const [, f] of t.match_key.matchAll(/this\.([a-zA-Z0-9_]+)/g)) {
+        if (String(before[f] ?? '') === String(after[f] ?? '')) continue;
+        const label = config.schema.find((x) => x.name === f)?.label ?? f;
+        throw new ConstraintError(
+          'posted_key',
+          `"${label}" can't change from ${String(before[f])} to ${String(after[f] ?? '(blank)')}: ` +
+            `${t.name} already posted against ${String(before[f])}. Delete the record and enter it again.`,
+        );
+      }
+    }
+  }
+
+  /** Undo what a record posted to other branches, so deleting it leaves stock as if it never happened. */
+  private async reversePostings(
+    config: OmdConfig,
+    rec: RecordData,
+    allModules: OmdModuleRecord[],
+    user?: DemoUser,
+  ): Promise<void> {
+    const posted = this.postedTriggers(config, rec, user);
+    const tenant = this.recordTenant(config, rec);
+    for (const t of posted) {
+      if (t.action === 'increment' || t.action === 'decrement') {
+        await this.runTrigger(invertTrigger(t), rec, allModules, user, tenant);
+      } else if (t.on === 'record_created') {
+        // A hold set at creation (machine Busy) is lifted by the module's own release trigger.
+        const release = config.automations.find(
+          (r): r is AutomationTrigger =>
+            r.kind === 'trigger' &&
+            r.on === 'state_changed' &&
+            r.action === 'set' &&
+            r.target_store === t.target_store &&
+            r.target_field === t.target_field &&
+            !posted.includes(r),
+        );
+        if (release) await this.executeTrigger(release, rec, allModules, user, tenant);
+      }
+    }
+  }
+
   async bulkImportRecords(
     config: OmdConfig,
     rows: RecordData[],
     user: DemoUser,
   ): Promise<{ imported: number; skipped: number; errors: string[] }> {
+    this.assertRoleAllowed(config, user, 'can_create');
     const { branch, store, primary_key, secondary_keys } = config.database;
     const db = await this.openBranchDb(branch, store, primary_key, secondary_keys);
     const table = db.table(store);
@@ -1842,12 +1938,15 @@ export class BranchDatabaseManager {
     config: OmdConfig,
     primaryKeyValue: string,
     user?: DemoUser,
+    allModules?: OmdModuleRecord[],
   ): Promise<void> {
+    this.assertRoleAllowed(config, user, 'can_delete');
     const { branch, store, primary_key, secondary_keys } = config.database;
     const db = await this.openBranchDb(branch, store, primary_key, secondary_keys);
     const existing = (await db.table(store).get(primaryKeyValue)) as RecordData | undefined;
     if (existing) {
       this.assertTenantWriteAllowed(config, existing, user, 'delete');
+      if (allModules) await this.reversePostings(config, existing, allModules, user);
     }
     await db.table(store).delete(primaryKeyValue);
     this.emitTelemetry({

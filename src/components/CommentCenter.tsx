@@ -109,7 +109,7 @@ export const CommentCenter: React.FC<CommentCenterProps> = ({
                 onClick={() => setFilterChannel(ch)}
                 className={`px-2 py-0.5 rounded-md text-[10px] font-medium border transition-colors ${
                   filterChannel === ch
-                    ? 'bg-slate-900 text-white border-slate-900'
+                    ? 'keep-dark bg-slate-900 text-white border-slate-900'
                     : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
                 }`}
               >

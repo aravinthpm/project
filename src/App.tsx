@@ -6,9 +6,11 @@ import {
   Database,
   GitBranch,
   Layers,
+  Moon,
   Settings,
   ShieldAlert,
   Sparkles,
+  Sun,
   X,
 } from 'lucide-react';
 import { AccountSwitcherButton, AuthLoginScreen } from './components/AuthGate';
@@ -62,7 +64,11 @@ export function App() {
   const [activeModuleId, setActiveModuleId] = useState<string>('');
   const [moduleTab, setModuleTab] = useState<ModuleTab>('operations');
 
-  const [records, setRecords] = useState<RecordData[]>([]);
+  // Rows are tagged with their module so a switch never shows one module's rows under another's columns.
+  const [loaded, setLoaded] = useState<{ moduleId: string; rows: RecordData[] }>({
+    moduleId: '',
+    rows: [],
+  });
   const [editingRecord, setEditingRecord] = useState<RecordData | null>(null);
   const [clonedDraft, setClonedDraft] = useState<RecordData | null>(null);
   const [tableSearchOverride, setTableSearchOverride] = useState<string>('');
@@ -82,6 +88,7 @@ export function App() {
   const [banner, setBanner] = useState<{
     title: string;
     details: string[];
+    error?: boolean;
   } | null>(null);
 
   const refreshCatalogForUser = useCallback(async (user: DemoUser | null) => {
@@ -119,6 +126,7 @@ export function App() {
   }, [currentUser, refreshCatalogForUser]);
 
   const handleLogin = (user: DemoUser) => {
+    if (user.id !== currentUser?.id) branchManager.clearTelemetry();
     setCurrentUser(user);
     try {
       sessionStorage.setItem('omd_demo_user_id', user.id);
@@ -132,6 +140,7 @@ export function App() {
   };
 
   const handleSignOut = () => {
+    branchManager.clearTelemetry();
     setCurrentUser(null);
     try {
       sessionStorage.removeItem('omd_demo_user_id');
@@ -150,33 +159,53 @@ export function App() {
     return parseOmd(activeModule.source);
   }, [activeModule]);
 
-  const mountActiveModuleBranch = useCallback(async () => {
-    if (activeSection !== 'module' || !currentUser || !parsedActive || !parsedActive.ok) {
-      setRecords([]);
-      return;
-    }
-    if (!parsedActive.config.access.screen_view.includes(currentUser.role)) {
-      setRecords([]);
-      return;
-    }
-    setLoadingScreen(true);
-    try {
-      const loaded = await branchManager.mountScreenBranch(
-        parsedActive.config,
-        currentUser,
-      );
-      setRecords(loaded);
-    } finally {
-      setLoadingScreen(false);
-    }
-  }, [activeSection, currentUser, parsedActive]);
+  const activeId = activeModule?.id ?? '';
+  const records = loaded.moduleId === activeId ? loaded.rows : [];
+  const setRecords = (rows: RecordData[]) => setLoaded({ moduleId: activeId, rows });
+
+  const mountActiveModuleBranch = useCallback(
+    async (isLive: () => boolean = () => true) => {
+      if (
+        activeSection !== 'module' ||
+        !currentUser ||
+        !parsedActive?.ok ||
+        !parsedActive.config.access.screen_view.includes(currentUser.role)
+      ) {
+        setLoaded({ moduleId: activeId, rows: [] });
+        return;
+      }
+      setLoadingScreen(true);
+      try {
+        const rows = await branchManager.mountScreenBranch(parsedActive.config, currentUser);
+        if (isLive()) setLoaded({ moduleId: activeId, rows });
+      } finally {
+        if (isLive()) setLoadingScreen(false);
+      }
+    },
+    [activeSection, currentUser, parsedActive, activeId],
+  );
 
   useEffect(() => {
+    let live = true;
     setEditingRecord(null);
     setClonedDraft(null);
     setBanner(null);
-    void mountActiveModuleBranch();
+    void mountActiveModuleBranch(() => live);
+    return () => {
+      live = false;
+    };
   }, [mountActiveModuleBranch]);
+
+  const openModule = (moduleId: string, filter = '') => {
+    setActiveModuleId(moduleId);
+    setActiveSection('module');
+    setModuleTab('operations');
+    setTableSearchOverride(filter);
+    setBanner(null);
+  };
+
+  const showError = (title: string, err: unknown) =>
+    setBanner({ title, details: [err instanceof Error ? err.message : String(err)], error: true });
 
   // Prevent blank screen if active user lacks access to current module after role switch
   useEffect(() => {
@@ -266,7 +295,7 @@ export function App() {
       details.push(`Cross-branch triggers: ${result.executedTriggers.join(' • ')}`);
     }
     return {
-      title: `Saved record ${pk} in isolated branch ${config.database.branch}`,
+      title: `Saved ${pk}`,
       details,
     };
   };
@@ -332,9 +361,10 @@ export function App() {
     if (!currentUser || !parsedActive || !parsedActive.ok) return;
     const config = parsedActive.config;
     const values: Record<string, unknown> = {};
+    const pk = String(record[config.database.primary_key] ?? '');
     for (const name of transition.requires ?? []) {
       const label = config.schema.find((f) => f.name === name)?.label ?? name;
-      const answer = window.prompt(label, String(record[name] ?? ''));
+      const answer = window.prompt(`${transition.label} ${pk}: ${label}`, String(record[name] ?? ''));
       if (answer === null) return;
       values[name] = answer.trim();
     }
@@ -349,7 +379,7 @@ export function App() {
         values,
       );
     } catch (err) {
-      window.alert(err instanceof Error ? err.message : 'Transition failed');
+      showError(`Could not ${transition.label} ${pk}`, err);
       return;
     }
     const refreshed = await branchManager.mountScreenBranch(config, currentUser);
@@ -374,22 +404,20 @@ export function App() {
         details: [`Settled at ${String(res.savedRecord.paid_at ?? '')}`],
       });
     } catch (err) {
-      setBanner({
-        title: `Could not mark ${pkVal} as Paid`,
-        details: [err instanceof Error ? err.message : 'Operation failed'],
-      });
+      showError(`Could not mark ${pkVal} as Paid`, err);
     }
     setRecords(await branchManager.mountScreenBranch(config, currentUser));
   };
 
   const handleDeleteRecord = async (pkValue: string) => {
     if (!currentUser || !parsedActive || !parsedActive.ok) return;
-    await branchManager.deleteRecord(parsedActive.config, pkValue, currentUser);
-    const refreshed = await branchManager.mountScreenBranch(
-      parsedActive.config,
-      currentUser,
-    );
-    setRecords(refreshed);
+    try {
+      await branchManager.deleteRecord(parsedActive.config, pkValue, currentUser, modules);
+      setBanner({ title: `Deleted ${pkValue}`, details: ['Stock and machine postings from it were reversed'] });
+    } catch (err) {
+      showError(`Could not delete ${pkValue}`, err);
+    }
+    setRecords(await branchManager.mountScreenBranch(parsedActive.config, currentUser));
   };
 
   const handleSaveModuleSource = async (updatedSource: string) => {
@@ -460,9 +488,7 @@ export function App() {
     };
     await branchManager.saveModule(newMod, payload.config);
     await refreshCatalogForUser(currentUser);
-    setActiveModuleId(id);
-    setActiveSection('module');
-    setModuleTab('operations');
+    openModule(id);
   };
 
   const handleProvisionMigratedModule = async (payload: {
@@ -494,7 +520,12 @@ export function App() {
     decision: 'approved' | 'rejected',
   ) => {
     if (!currentUser) return;
-    await branchManager.resolveGovernanceRequest(id, decision, currentUser, modules);
+    try {
+      await branchManager.resolveGovernanceRequest(id, decision, currentUser, modules);
+    } catch (err) {
+      showError(`Could not ${decision === 'approved' ? 'approve' : 'reject'} ${id}`, err);
+      return;
+    }
     setGovernanceRequests(
       await branchManager.getGovernanceRequests(currentUser.companyId),
     );
@@ -567,12 +598,8 @@ export function App() {
         pendingGovernanceCount={pendingGovCount}
         branding={branding}
         onSelectSection={(sec, modId) => {
+          if (modId) return openModule(modId);
           setActiveSection(sec);
-          if (modId) {
-            setActiveModuleId(modId);
-            setModuleTab('operations');
-            setTableSearchOverride('');
-          }
           setBanner(null);
         }}
         onOpenNewModule={() => setIsNewModalOpen(true)}
@@ -592,19 +619,16 @@ export function App() {
           <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4">
             <QuickJumpBar
               targets={quickJumpTargets}
-              onSelectTarget={(target, filterQuery) => {
-                setActiveSection(target.section);
-                if (target.moduleId) {
-                  setActiveModuleId(target.moduleId);
-                  setModuleTab('operations');
-                  setTableSearchOverride(filterQuery ?? '');
-                }
-              }}
+              onSelectTarget={(target, filterQuery) =>
+                target.moduleId
+                  ? openModule(target.moduleId, filterQuery)
+                  : setActiveSection(target.section)
+              }
             />
 
             <div className="flex items-center gap-3">
-              {activeSection === 'module' && config && canViewScreen && (
-                <div className="hidden xl:flex items-center gap-1.5 bg-slate-100 p-1 rounded-xl border border-slate-200">
+              {activeSection === 'module' && config && canViewScreen && currentUser.canConfigureSystem && (
+                <div className="flex items-center gap-1.5 bg-slate-100 p-1 rounded-xl border border-slate-200">
                   <button
                     type="button"
                     onClick={() => setModuleTab('operations')}
@@ -617,20 +641,18 @@ export function App() {
                     <Layers className="w-3.5 h-3.5" />
                     Workspace
                   </button>
-                  {currentUser.canConfigureSystem && (
-                    <button
-                      type="button"
-                      onClick={() => setModuleTab('source')}
-                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
-                        moduleTab === 'source'
-                          ? 'bg-white text-slate-900 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      <Code2 className="w-3.5 h-3.5" />
-                      .omd Studio
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setModuleTab('source')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
+                      moduleTab === 'source'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Code2 className="w-3.5 h-3.5" />
+                    .omd Studio
+                  </button>
                   <button
                     type="button"
                     onClick={() => setModuleTab('inspector')}
@@ -646,6 +668,7 @@ export function App() {
                 </div>
               )}
 
+              <ThemeToggle />
               <AccountSwitcherButton
                 currentUser={currentUser}
                 onSwitchUser={handleLogin}
@@ -658,7 +681,7 @@ export function App() {
             <div className="max-w-7xl mx-auto mt-3 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2.5 flex-wrap">
                 {config?.meta?.code && (
-                  <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-slate-900 text-white">
+                  <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded keep-dark bg-slate-900 text-white">
                     {config.meta.code}
                   </span>
                 )}
@@ -698,37 +721,6 @@ export function App() {
                 )}
               </div>
 
-              <div className="flex xl:hidden items-center gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200">
-                <button
-                  type="button"
-                  onClick={() => setModuleTab('operations')}
-                  className={`px-2.5 py-1 rounded text-xs font-medium ${
-                    moduleTab === 'operations' ? 'bg-white shadow-xs' : 'text-slate-600'
-                  }`}
-                >
-                  Workspace
-                </button>
-                {currentUser.canConfigureSystem && (
-                  <button
-                    type="button"
-                    onClick={() => setModuleTab('source')}
-                    className={`px-2.5 py-1 rounded text-xs font-medium ${
-                      moduleTab === 'source' ? 'bg-white shadow-xs' : 'text-slate-600'
-                    }`}
-                  >
-                    .omd
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setModuleTab('inspector')}
-                  className={`px-2.5 py-1 rounded text-xs font-medium ${
-                    moduleTab === 'inspector' ? 'bg-white shadow-xs' : 'text-slate-600'
-                  }`}
-                >
-                  DB
-                </button>
-              </div>
             </div>
           )}
         </header>
@@ -737,14 +729,25 @@ export function App() {
         <div className="flex-1 px-6 py-6">
           <div className="max-w-7xl mx-auto space-y-6">
             {banner && (
-              <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 flex items-start justify-between gap-3">
-                <div className="flex items-start gap-2.5 text-xs text-emerald-900">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <div
+                role={banner.error ? 'alert' : 'status'}
+                className={`border rounded-xl px-4 py-3 flex items-start justify-between gap-3 ${
+                  banner.error
+                    ? 'bg-rose-50 border-rose-200 text-rose-900'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                }`}
+              >
+                <div className="flex items-start gap-2.5 text-xs">
+                  {banner.error ? (
+                    <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  )}
                   <div className="space-y-1">
                     <p className="font-semibold">{banner.title}</p>
                     {banner.details.map((d, idx) => (
-                      <p key={idx} className="flex items-center gap-1.5 text-emerald-800">
-                        <Sparkles className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <p key={idx} className="flex items-center gap-1.5">
+                        {!banner.error && <Sparkles className="w-3.5 h-3.5 text-amber-600 shrink-0" />}
                         <span>{d}</span>
                       </p>
                     ))}
@@ -753,7 +756,8 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => setBanner(null)}
-                  className="text-emerald-700 hover:text-emerald-950 p-1"
+                  aria-label="Dismiss"
+                  className="opacity-70 hover:opacity-100 p-1"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -766,13 +770,7 @@ export function App() {
                 modules={modules}
                 governanceRequests={governanceRequests}
                 branding={branding}
-                onNavigate={(sec, modId) => {
-                  setActiveSection(sec);
-                  if (modId) {
-                    setActiveModuleId(modId);
-                    setModuleTab('operations');
-                  }
-                }}
+                onNavigate={(sec, modId) => (modId ? openModule(modId) : setActiveSection(sec))}
                 onResolveGovernance={handleResolveGovernance}
               />
             )}
@@ -781,11 +779,7 @@ export function App() {
               <ControlTower
                 currentUser={currentUser}
                 modules={modules}
-                onOpenModule={(modId) => {
-                  setActiveModuleId(modId);
-                  setActiveSection('module');
-                  setModuleTab('operations');
-                }}
+                onOpenModule={(modId) => openModule(modId)}
               />
             )}
 
@@ -798,11 +792,7 @@ export function App() {
                 currentUser={currentUser}
                 modules={modules}
                 onSaveModuleConfig={handleSaveVisualFlowConfig}
-                onJumpToModule={(modId) => {
-                  setActiveModuleId(modId);
-                  setActiveSection('module');
-                  setModuleTab('operations');
-                }}
+                onJumpToModule={(modId) => openModule(modId)}
               />
             )}
 
@@ -842,7 +832,7 @@ export function App() {
                       allModules={modules}
                       currentUser={currentUser}
                       pages={records}
-                      onRefreshParent={mountActiveModuleBranch}
+                      onRefreshParent={() => mountActiveModuleBranch()}
                       onModulesUpdated={() => refreshCatalogForUser(currentUser)}
                     />
                   ) : (
@@ -861,6 +851,7 @@ export function App() {
                         onSubmitRecord={handleSubmitRecord}
                       />
                       <DataTable
+                        key={activeId}
                         config={config}
                         currentUser={currentUser}
                         records={records}
@@ -871,10 +862,16 @@ export function App() {
                           window.scrollTo({ top: 0, behavior: 'smooth' });
                         }}
                         onCloneRecord={(rec) => {
-                          const clone = { ...rec };
-                          delete clone[config.database.primary_key];
-                          delete clone._sla_started_at;
-                          delete clone._updated_at_ms;
+                          // Copy what a person typed, not the source's stamps, postings or payment.
+                          const clone: RecordData = {};
+                          for (const f of config.schema) {
+                            if (f.show_in_form && f.name !== config.database.primary_key) {
+                              clone[f.name] = rec[f.name];
+                            }
+                          }
+                          for (const t of config.sub_schemas) clone[t.name] = rec[t.name];
+                          const pay = config.schema.find((f) => f.name === 'payment_status');
+                          if (pay) clone.payment_status = pay.default ?? 'Unpaid';
                           if (config.workflow?.initial) {
                             clone[config.workflow.state_field] = config.workflow.initial;
                           }
@@ -925,7 +922,7 @@ export function App() {
                 />
               )}
 
-            {activeSection === 'module' && moduleTab === 'inspector' && (
+            {activeSection === 'module' && moduleTab === 'inspector' && currentUser.canConfigureSystem && (
               <BranchInspector activeBranch={config?.database.branch ?? null} />
             )}
           </div>
@@ -1016,6 +1013,32 @@ export function App() {
         />
       )}
     </div>
+  );
+}
+
+function ThemeToggle() {
+  const [dark, setDark] = useState(() => document.documentElement.classList.contains('dark'));
+  const toggle = () => {
+    const next = !dark;
+    document.documentElement.classList.toggle('dark', next);
+    try {
+      localStorage.setItem('omd_theme', next ? 'dark' : 'light');
+    } catch {
+      // private mode: the choice lasts for this tab only
+    }
+    setDark(next);
+  };
+  const label = dark ? 'Switch to light mode' : 'Switch to dark mode';
+  return (
+    <button
+      type="button"
+      onClick={toggle}
+      aria-label={label}
+      title={label}
+      className="p-2 rounded-xl border border-slate-200 bg-white text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+    >
+      {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+    </button>
   );
 }
 

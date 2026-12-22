@@ -12,10 +12,12 @@ The ERP runs a manufacturing business from purchase to payment: buy raw material
 ```bash
 npm install
 npm run dev            # http://localhost:5173
-npm test               # 55 tests: parser, engine, access, tenancy, supply-chain flows
+npm test               # 60 tests: parser, engine, access, tenancy, supply-chain flows
 npm run build          # type-check + production bundle in dist/
 npm run omd -- check <file.omd>   # compile a module from the terminal (see LANG.md §1)
 ```
+
+Use the sun/moon button in the top bar to switch between **light and dark mode**. The first visit follows your system setting; after that your choice is remembered.
 
 All data lives in your browser's IndexedDB, one database per branch (`omd_branch_<branch>`). The demo data is seeded on first load and re-seeded whenever `SEED_VERSION` in `src/db/seedData.ts` goes up, which **wipes local demo edits**.
 
@@ -50,7 +52,10 @@ Yield, reorder alerts and costing only work once these are filled in:
 
 ## 4. Daily work, step by step
 
-Most of this is done on **2D Control Tower**. Every module also has its own table and form in the sidebar.
+Most of this is done on **2D Control Tower**. Every module also has its own records table and entry form in the sidebar:
+
+- The **records table** comes first. Click a column header to sort (again for descending, a third time for the default). The action buttons stay pinned at the right edge of each row, however wide the table is.
+- The **New Entry** form starts folded. Click its header or press **Alt+N** to open it. **Alt+1…9** jumps to a field and **Ctrl+Enter** saves. Your open/folded choice is remembered.
 
 ### Buy (Purchase Orders)
 
@@ -62,8 +67,8 @@ Most of this is done on **2D Control Tower**. Every module also has its own tabl
 ### Make (Daily Batch Log / Cluster Production Log)
 
 1. **Start a batch** using one of:
-   - **Visual Tap Pad**: tap a ready machine, one or more materials with kg, and the product.
-   - **Multi-Line Notebook**: one line per batch, e.g. `CH-01 RM-001 40kg RM-002 5kg FG-001` (syntax in LANG.md §7). Every line is checked first; if any line is wrong, nothing is logged and the error says which line.
+   - **Tap Pad**: tap a ready machine, one or more materials with kg, and the product.
+   - **Notebook Register**: one line per batch, e.g. `CH-01 RM-001 40kg RM-002 5kg FG-001` (syntax in LANG.md §7). Every line is checked first, including the **total kg per material across all lines against stock**. If any line is wrong, nothing is logged and the error says which line. If the engine still refuses a line part-way, the message lists the batches already logged and leaves only the unlogged lines in the box, so nothing gets entered twice.
    - The module's **New** form.
 
    Starting a batch issues the material (stock goes down) and marks the machine **Busy**.
@@ -99,6 +104,10 @@ If a dispatched quantity is corrected (15 instead of 20), the difference goes ba
 
 - A status changes **only through its action buttons**. The status buttons in edit forms are greyed out, so stock can never be skipped by editing.
 - Completed batches and invoiced orders are locked. An edit becomes a **change request** in **Change Approvals**, which needs a reason. When the owner approves a corrected quantity, the stock difference is posted. For example, a batch recount from 2,330 to 2,365 adds 35 pieces to FG.
+- **Maker-checker**: the person who raised a change request cannot approve it; a second approver must. Approving runs the same checks as an edit (for example, output the material couldn't make is refused).
+- **Editing the material issued** on a running batch moves raw stock by the difference: the old lines go back and the new lines are issued.
+- Once a record has posted to a machine or product, the field that points there is frozen. A running batch can't be moved to another machine (the first would stay Busy for ever), and a completed batch can't be re-pointed to another FG. Delete and re-enter instead.
+- **Delete** (admin only, with a confirmation) **reverses everything the record posted**. Deleting a running batch returns its material and frees its machine; deleting a dispatched order puts its pieces back in stock.
 - Changes to master (static) fields ask for a reason and keep the old record in **Change & Asset Logs**.
 
 ## 5. The Control Tower
@@ -112,6 +121,7 @@ If a dispatched quantity is corrected (15 instead of 20), the difference goes ba
 | 5. Payments Pending | unpaid sales and expenses | mark paid |
 | 3rd-party route | every vendor handoff, by batch | dispatch, update, mark returned |
 
+- The **Command Center** is the manager's page: alerts, KPIs and change requests waiting for approval. The vendor scorecard, the comment feed and the task steps live on the tower, next to the handoffs they belong to.
 - The plant/cluster switcher at the top filters every zone.
 - Admins can hide and reorder zones (**Customize zones**).
 - Zones for modules your role cannot see are not shown.
@@ -129,11 +139,14 @@ If a dispatched quantity is corrected (15 instead of 20), the difference goes ba
 | `Cannot issue more raw material (kg) than available` | Not enough stock. | Receive a PO, or issue less. |
 | `Role "x" cannot create/edit …` | Your role is outside `@access`. | Ask someone with the role. |
 | `Tenant isolation block` | The record belongs to another plant or cluster. | Switch to the right account. |
-| `Nothing logged. Line N: …` | One notebook line is wrong. | Fix that line; nothing was saved. |
+| `Nothing logged. Line N: …` / `RM-x: N kg asked across the register` | A notebook line is wrong, or the lines together need more stock than there is. | Fix it; nothing was saved. |
+| `"Machine Key" can't change from …` | The record already posted against that machine or SKU. | Delete the record (stock is reversed) and enter it again. |
+| `You raised CR-…; another approver … must approve it` | Maker-checker. | Ask the other approver (admin or owner). |
+| `Role "x" cannot delete / cannot review …` | Delete is admin-only; approvals need an approver role. | Ask an admin or owner. |
 
 ## 7. Changing the system (admins and developers)
 
-- **Change a module**: open it, go to **.omd Studio**, edit, then **Save & Compile**. Every block and rule is in [LANG.md](LANG.md). Check the result with `npm run omd -- check`.
+- **Change a module**: open it, go to **.omd Studio**, edit, then **Save & Compile**. The **.omd Studio** and **DB Inspector** tabs are shown only to users who can configure the system. Every block and rule is in [LANG.md](LANG.md). Check the result with `npm run omd -- check`.
 - **Add a field without code**: use **Visual Data Flow** or a sub-page's **Add field**.
 - **Move from spreadsheets**: **Excel-to-.omd & Tally** infers a module from an `.xlsx` or `.csv` and imports the rows. The same screen exports Tally Prime XML for the CA.
 - **Branding and phases**: **Workspace Settings** (admin).
@@ -157,6 +170,6 @@ If a dispatched quantity is corrected (15 instead of 20), the difference goes ba
 
 1. Put business rules in `.omd` (in `seedData.ts` for the demo modules), not in React. The screens only call the engine.
 2. Enforce permissions and stock rules in `branchManager.ts`. A hidden button is not a control.
-3. Stock moves only through `state_changed` triggers on transitions. Put a constraint scoped with `on:` in front of any trigger that removes stock.
+3. Stock moves only through triggers (`record_created` for material issue, `state_changed` for everything else). The engine records which triggers posted for each record in `_posted_triggers`, and uses it to re-post edits, reverse deletes and freeze match keys. Put a constraint scoped with `on:` in front of any trigger that removes stock.
 4. After changing demo modules or records, raise `SEED_VERSION`, run `npm test`, `npx tsc --noEmit` and `npm run omd -- check` on exported modules, and click the flow in the browser.
 5. Keep `serializeOmd` lossless. `roundtrip.test.ts` fails if a GUI save would drop anything.

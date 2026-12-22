@@ -331,6 +331,12 @@ export const ImportExportHub: React.FC<ImportExportHubProps> = ({
       setSheetRows([]);
       setSheetHeaders([]);
       onImportComplete(selectedModule.id);
+    } catch (err) {
+      setImportStatus({
+        imported: 0,
+        skipped: sheetRows.length,
+        errors: [err instanceof Error ? err.message : String(err)],
+      });
     } finally {
       setImporting(false);
     }
@@ -567,7 +573,7 @@ export const ImportExportHub: React.FC<ImportExportHubProps> = ({
                       Download .omd
                     </button>
                   </div>
-                  <pre className="p-4 bg-slate-900 text-slate-100 font-mono text-[11px] leading-5 max-h-60 overflow-auto">
+                  <pre className="keep-dark p-4 bg-slate-900 text-slate-100 font-mono text-[11px] leading-5 max-h-60 overflow-auto">
                     {gen.source}
                   </pre>
                 </div>
@@ -764,7 +770,7 @@ export const ImportExportHub: React.FC<ImportExportHubProps> = ({
                 <button
                   type="button"
                   onClick={() => exportModuleData(parsedConfig, records, 'xlsx')}
-                  className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white shadow-xs transition-colors"
+                  className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl text-xs font-semibold keep-dark bg-slate-900 hover:bg-slate-800 text-white shadow-xs transition-colors"
                 >
                   <FileSpreadsheet className="w-4 h-4" />
                   Excel (.xlsx)
@@ -797,7 +803,7 @@ export const ImportExportHub: React.FC<ImportExportHubProps> = ({
                 {showXmlPreview ? 'Hide Tally XML Preview' : 'Preview Tally XML Output'}
               </button>
               {showXmlPreview && (
-                <pre className="mt-2 max-h-60 overflow-auto p-3 rounded-xl bg-slate-900 text-emerald-300 font-mono text-[10px] leading-4">
+                <pre className="mt-2 max-h-60 overflow-auto p-3 rounded-xl keep-dark bg-slate-900 text-emerald-300 font-mono text-[10px] leading-4">
                   {tallyPreview || 'No records to preview.'}
                 </pre>
               )}
