@@ -181,6 +181,7 @@ export function serializeOmd(config: OmdConfig): string {
     for (const c of config.constraints) {
       out.push(`  rule ${q(c.name)} {`);
       if (c.for_each) out.push(`    for_each: ${q(c.for_each)}`);
+      if (c.on?.length) out.push(`    on: ${qArr(c.on)}`);
       out.push(`    when: ${q(c.when)}`);
       out.push(`    error_message: ${q(c.error_message)}`);
       out.push('  }');

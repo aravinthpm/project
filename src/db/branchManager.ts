@@ -916,15 +916,20 @@ export class BranchDatabaseManager {
     }
   }
 
+  /** event: "create", "update" or the transition name. A rule without `on` covers create + update. */
   private async assertConstraints(
     config: OmdConfig,
     record: RecordData,
-    user?: DemoUser,
+    user: DemoUser | undefined,
+    event: string,
   ): Promise<void> {
-    if (config.constraints.length === 0) return;
+    const rules = config.constraints.filter((r) =>
+      r.on ? r.on.includes(event) : event === 'create' || event === 'update',
+    );
+    if (rules.length === 0) return;
     const lookups = await this.resolveLookupsForRecord(config, record);
 
-    for (const rule of config.constraints) {
+    for (const rule of rules) {
       let violated = false;
       if (rule.for_each && Array.isArray(record[rule.for_each])) {
         const links = this.lineLinks(config, rule.for_each);
@@ -954,11 +959,25 @@ export class BranchDatabaseManager {
     }
   }
 
-  /** Fill line-table columns declared in a link's auto_fill (e.g. material rate). */
+  /**
+   * Fill blanks declared in a link's auto_fill (e.g. material rate, std weight per piece).
+   * Done on save so records made outside the form (Control Tower, notebook) get them too.
+   */
   private async fillLineAutoValues(
     config: OmdConfig,
     record: RecordData,
   ): Promise<void> {
+    const topLinks = config.correlations.filter((l) => !l.local_field.includes('.') && l.auto_fill);
+    if (topLinks.length) {
+      const lookups = await this.resolveLookupsForRecord({ ...config, correlations: topLinks }, record);
+      for (const link of topLinks) {
+        const remote = lookups[link.local_field];
+        for (const [local, src] of Object.entries(link.auto_fill ?? {})) {
+          const missing = record[local] === undefined || record[local] === '' || record[local] === null;
+          if (missing && remote?.[src] !== undefined) record[local] = remote[src];
+        }
+      }
+    }
     for (const table of config.sub_schemas) {
       const rows = record[table.name];
       if (!Array.isArray(rows)) continue;
@@ -1143,7 +1162,9 @@ export class BranchDatabaseManager {
       record[primary_key] = generated;
     }
 
-    if (config.workflow?.initial && !record[config.workflow.state_field]) {
+    // A new record starts in the initial state; later states are reached only through
+    // transitions, which run the stock/machine triggers.
+    if (config.workflow?.initial) {
       record[config.workflow.state_field] = config.workflow.initial;
     }
 
@@ -1196,7 +1217,7 @@ export class BranchDatabaseManager {
     this.assertSecondaryKeysUnique(config, record, existing);
     this.assertMaterialLines(config, record);
     await this.assertReferencesWithinTenant(config, record, user);
-    await this.assertConstraints(config, record, user);
+    await this.assertConstraints(config, record, user, 'create');
     this.syncSlaTimers(config, record);
 
     await table.put(record);
@@ -1247,6 +1268,7 @@ export class BranchDatabaseManager {
     user?: DemoUser,
     staticChangeReason?: string,
     moduleId?: string,
+    allModules?: OmdModuleRecord[],
   ): Promise<SaveExecutionResult> {
     this.assertRoleAllowed(config, user, 'can_edit');
     const { branch, store, primary_key, secondary_keys } = config.database;
@@ -1263,6 +1285,14 @@ export class BranchDatabaseManager {
 
     if (!this.isTenantBypassAllowed(config, user) && config.tenancy && user && original) {
       draft[config.tenancy.tenant_field] = original[config.tenancy.tenant_field];
+    }
+
+    const sf = config.workflow?.state_field;
+    if (sf && original && String(draft[sf] ?? '') !== String(original[sf] ?? '')) {
+      throw new ConstraintError(
+        'workflow_state',
+        `"${String(original[sf])}" can only change through a workflow action, not an edit.`,
+      );
     }
 
     const prepared = normalizeMaterialLines(config, draft);
@@ -1295,7 +1325,7 @@ export class BranchDatabaseManager {
     this.assertSecondaryKeysUnique(config, record, existingAll);
     this.assertMaterialLines(config, record);
     await this.assertReferencesWithinTenant(config, record, user);
-    await this.assertConstraints(config, record, user);
+    await this.assertConstraints(config, record, user, 'update');
     this.syncSlaTimers(config, record);
 
     // Preserve immutable old record snapshot if any tier: "static" attribute changed!
@@ -1350,6 +1380,9 @@ export class BranchDatabaseManager {
       store,
       detail: `Updated ${String(record[primary_key])} in "${store}"`,
     });
+    if (original && allModules) {
+      await this.postQuantityDeltas(config, original, record, allModules, user);
+    }
 
     return { savedRecord: record, appliedRules, executedTriggers: [], staticChangesLogged };
   }
@@ -1425,9 +1458,15 @@ export class BranchDatabaseManager {
       }
     }
     const nextState = String(updated[stateField]);
+    await this.assertConstraints(config, updated, user, transition.name);
 
     if (config.database.store.includes('batch') && nextState === 'Completed') {
       updated.completed_at = nowIso;
+      const startMs = Date.parse(String(record.started_at ?? ''));
+      // Hours the machine was held by this batch (it stays Busy through a QC hold).
+      if (Number.isFinite(startMs)) {
+        updated.run_hours = Math.round(((Date.now() - startMs) / 3_600_000) * 100) / 100;
+      }
     }
     if (config.database.store.includes('purchase') && transition.to === 'Received') {
       updated.received_at = nowIso;
@@ -1443,6 +1482,17 @@ export class BranchDatabaseManager {
     }
 
     this.syncSlaTimers(config, updated);
+
+    const firing = config.automations.filter(
+      (item): item is AutomationTrigger =>
+        item.kind === 'trigger' &&
+        item.on === 'state_changed' &&
+        (!item.when || evaluateFilter(item.when, updated, updated, user)),
+    );
+    if (firing.length) {
+      const prev = Array.isArray(record._posted_triggers) ? (record._posted_triggers as string[]) : [];
+      updated._posted_triggers = [...new Set([...prev, ...firing.map((t) => t.name)])];
+    }
 
     const { branch, store, primary_key, secondary_keys } = config.database;
     const db = await this.openBranchDb(branch, store, primary_key, secondary_keys);
@@ -1501,19 +1551,15 @@ export class BranchDatabaseManager {
     }
 
     const executedTriggers: string[] = [];
-    for (const item of config.automations) {
-      if (item.kind === 'trigger' && item.on === 'state_changed') {
-        if (!item.when || evaluateFilter(item.when, updated, updated, user)) {
-          const summary = await this.runTrigger(
-            item,
-            updated,
-            allModules,
-            user,
-            this.recordTenant(config, updated),
-          );
-          if (summary) executedTriggers.push(summary);
-        }
-      }
+    for (const item of firing) {
+      const summary = await this.runTrigger(
+        item,
+        updated,
+        allModules,
+        user,
+        this.recordTenant(config, updated),
+      );
+      if (summary) executedTriggers.push(summary);
     }
 
     return { savedRecord: updated, appliedRules, executedTriggers };
@@ -1653,6 +1699,9 @@ export class BranchDatabaseManager {
           );
         }
         await table.put(updated);
+        if (parsed && parsed.ok) {
+          await this.postQuantityDeltas(parsed.config, existing, updated, allModules, reviewer);
+        }
       }
     }
 
@@ -1669,6 +1718,38 @@ export class BranchDatabaseManager {
       store: req.store,
       detail: `${decision === 'approved' ? 'Approved' : 'Rejected'} Change Request ${req.id} for ${req.recordId}`,
     });
+  }
+
+  /**
+   * A stock trigger already posted this record's quantity (e.g. good output into FG stock).
+   * When an edit or approved correction changes that quantity, post only the difference.
+   */
+  private async postQuantityDeltas(
+    config: OmdConfig,
+    before: RecordData,
+    after: RecordData,
+    allModules: OmdModuleRecord[],
+    user?: DemoUser,
+  ): Promise<void> {
+    for (const item of config.automations) {
+      if (item.kind !== 'trigger' || item.on !== 'state_changed' || item.for_each) continue;
+      if (item.action !== 'increment' && item.action !== 'decrement') continue;
+      const field = /^\s*this\.([a-zA-Z0-9_]+)\s*$/.exec(item.by_value)?.[1];
+      if (!field) continue;
+      const posted = Array.isArray(after._posted_triggers)
+        ? (after._posted_triggers as string[]).includes(item.name)
+        : !item.when || evaluateFilter(item.when, after, after, user); // records seeded before tracking
+      if (!posted) continue;
+      const delta = Number(after[field] ?? 0) - Number(before[field] ?? 0);
+      if (!Number.isFinite(delta) || delta === 0) continue;
+      await this.executeTrigger(
+        { ...item, by_value: String(delta) },
+        after,
+        allModules,
+        user,
+        this.recordTenant(config, after),
+      );
+    }
   }
 
   async bulkImportRecords(
@@ -1736,7 +1817,7 @@ export class BranchDatabaseManager {
 
       try {
         this.assertSecondaryKeysUnique(config, rec, runningList);
-        await this.assertConstraints(config, rec, user);
+        await this.assertConstraints(config, rec, user, 'create');
         this.syncSlaTimers(config, rec);
         await table.put(rec);
         runningList.push(rec);

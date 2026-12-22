@@ -1013,16 +1013,22 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
           }
 
           if (field.ui_input === 'segmented_buttons') {
+            // Status moves only through workflow actions, which run the stock triggers.
+            const isStateField = field.name === config.workflow?.state_field;
             return (
               <div key={field.name} className={colSpanClass}>
                 {renderLabel()}
-                <div className="inline-flex flex-wrap gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200">
+                <div
+                  className="inline-flex flex-wrap gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200"
+                  title={isStateField ? 'Change status with the workflow action buttons' : undefined}
+                >
                   {(field.options ?? []).map((opt) => {
                     const selected = String(val ?? '') === opt;
                     return (
                       <button
                         key={opt}
                         type="button"
+                        disabled={isStateField}
                         onClick={() => updateField(field, opt)}
                         className={`px-2.5 py-1 rounded-md text-xs font-medium transition-all ${
                           selected

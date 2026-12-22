@@ -37,3 +37,4 @@ Open `http://localhost:5173` in your browser and select any demo account from th
 - `npm test` — Run Vitest unit & `.omd` parser/evaluator test suite
 - `npm run build` — Type-check with `tsc` and build production bundle into `dist/`
 - `npm run preview` — Preview the production build locally
+- `npm run omd -- check|fmt|export|capture` — Compile, format, export or try `.omd` modules from the terminal (see LANG.md)
