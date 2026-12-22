@@ -253,11 +253,13 @@ export const SubPagesWorkspace: React.FC<SubPagesWorkspaceProps> = ({
       ),
     }));
 
-    const res = await branchManager.bulkImportRecords(
-      reviewsCfg,
-      mapped,
-      currentUser,
-    );
+    let res;
+    try {
+      res = await branchManager.bulkImportRecords(reviewsCfg, mapped, currentUser);
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : String(err));
+      return;
+    }
     await loadChildData();
     setStatusMsg(
       `Imported ${res.imported} Google Forms reviews into ${String(
@@ -413,7 +415,7 @@ export const SubPagesWorkspace: React.FC<SubPagesWorkspaceProps> = ({
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-white">
+                  <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded keep-dark bg-slate-900 text-white">
                     {String(page.event_code ?? id)}
                   </span>
                   <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700">
@@ -613,7 +615,7 @@ export const SubPagesWorkspace: React.FC<SubPagesWorkspaceProps> = ({
                   onClick={() => setStageFilter(st)}
                   className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
                     stageFilter === st
-                      ? 'bg-slate-900 text-white'
+                      ? 'keep-dark bg-slate-900 text-white'
                       : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
                 >

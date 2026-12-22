@@ -127,7 +127,7 @@ export const NewModuleModal: React.FC<NewModuleModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-3xl overflow-hidden flex flex-col max-h-[90vh]">
         <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -195,7 +195,7 @@ export const NewModuleModal: React.FC<NewModuleModalProps> = ({
               onChange={(e) => setSource(e.target.value)}
               spellCheck={false}
               rows={15}
-              className="w-full rounded-xl border border-slate-800 bg-slate-950 text-slate-100 p-4 font-mono text-xs leading-5 focus:outline-none"
+              className="w-full rounded-xl border border-slate-800 keep-dark bg-slate-950 text-slate-100 p-4 font-mono text-xs leading-5 focus:outline-none"
             />
           </div>
 

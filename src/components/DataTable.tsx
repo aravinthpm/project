@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Clock,
   Copy,
   Download,
@@ -99,6 +101,12 @@ export const DataTable: React.FC<DataTableProps> = ({
   onExport,
 }) => {
   const [search, setSearch] = useState(initialSearch);
+  // Header click: ascending, then descending, then back to the module's default order.
+  const [sortBy, setSortBy] = useState<{ field: string; desc: boolean } | null>(null);
+  const cycleSort = (field: string) =>
+    setSortBy((cur) =>
+      cur?.field !== field ? { field, desc: false } : cur.desc ? null : { field, desc: true },
+    );
 
   useEffect(() => {
     setSearch(initialSearch);
@@ -132,19 +140,17 @@ export const DataTable: React.FC<DataTableProps> = ({
     const q = search.trim().toLowerCase();
     const list = [...records];
 
-    const sortSpec = config.views_meta?.default_sort;
-    if (sortSpec) {
-      const [sortField, dirRaw] = sortSpec.trim().split(/\s+/);
-      const desc = dirRaw?.toLowerCase() === 'desc';
+    const [defField, defDir] = (config.views_meta?.default_sort ?? '').trim().split(/\s+/);
+    const sort = sortBy ?? (defField ? { field: defField, desc: defDir?.toLowerCase() === 'desc' } : null);
+    if (sort) {
       list.sort((a, b) => {
-        const av = a[sortField];
-        const bv = b[sortField];
-        if (typeof av === 'number' && typeof bv === 'number') {
-          return desc ? bv - av : av - bv;
-        }
-        return desc
-          ? String(bv ?? '').localeCompare(String(av ?? ''))
-          : String(av ?? '').localeCompare(String(bv ?? ''));
+        const av = a[sort.field];
+        const bv = b[sort.field];
+        const cmp =
+          typeof av === 'number' && typeof bv === 'number'
+            ? av - bv
+            : String(av ?? '').localeCompare(String(bv ?? ''), undefined, { numeric: true });
+        return sort.desc ? -cmp : cmp;
       });
     } else {
       list.reverse();
@@ -158,7 +164,7 @@ export const DataTable: React.FC<DataTableProps> = ({
           .includes(q),
       ),
     );
-  }, [records, search, visibleColumns, config.views_meta?.default_sort]);
+  }, [records, search, visibleColumns, config.views_meta?.default_sort, sortBy]);
 
   const pkField = config.database.primary_key;
   const exportsList = config.views_meta?.exports ?? ['csv', 'json'];
@@ -278,7 +284,7 @@ export const DataTable: React.FC<DataTableProps> = ({
         <div className="flex items-center gap-2 flex-wrap">
           <Table2 className="w-4 h-4 text-slate-500" />
           <h3 className="text-sm font-semibold text-slate-800">
-            Stored Records ({sortedAndFilteredRecords.length})
+            Records ({sortedAndFilteredRecords.length})
           </h3>
           <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-100 text-slate-600">
             {config.database.branch}.{config.database.store}
@@ -320,13 +326,22 @@ export const DataTable: React.FC<DataTableProps> = ({
               {visibleColumns.map((col) => {
                 const isPk = col.name === pkField;
                 const isSk = Boolean(config.database.secondary_keys?.includes(col.name));
+                const sorted = sortBy?.field === col.name ? sortBy : null;
                 return (
                   <th
                     key={col.name}
+                    aria-sort={sorted ? (sorted.desc ? 'descending' : 'ascending') : undefined}
                     className="px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500 whitespace-nowrap"
                   >
-                    <span className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => cycleSort(col.name)}
+                      title={`Sort by ${col.label}`}
+                      className="inline-flex items-center gap-1 uppercase tracking-wider hover:text-slate-800"
+                    >
                       {col.label}
+                      {sorted &&
+                        (sorted.desc ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />)}
                       {isPk && (
                         <span className="text-[9px] font-mono px-1 rounded bg-indigo-100 text-indigo-700">
                           PK
@@ -337,7 +352,7 @@ export const DataTable: React.FC<DataTableProps> = ({
                           SK
                         </span>
                       )}
-                    </span>
+                    </button>
                   </th>
                 );
               })}
@@ -347,8 +362,8 @@ export const DataTable: React.FC<DataTableProps> = ({
                 </th>
               )}
               {showActions && (
-                <th className="px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500 text-right whitespace-nowrap">
-                  Workflow &amp; Actions
+                <th className="sticky right-0 bg-slate-50 shadow-[-6px_0_6px_-6px_rgb(0_0_0/0.15)] px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500 text-right whitespace-nowrap">
+                  Actions
                 </th>
               )}
             </tr>
@@ -385,10 +400,7 @@ export const DataTable: React.FC<DataTableProps> = ({
                 const activeSla = slaResults.find((s) => s.active);
 
                 return (
-                  <tr
-                    key={pkVal}
-                    className="hover:bg-slate-50/80 transition-colors"
-                  >
+                  <tr key={pkVal} className="group hover:bg-slate-50 transition-colors">
                     {visibleColumns.map((col) => (
                       <td key={col.name} className="px-4 py-3 whitespace-nowrap">
                         {renderCell(col, rec)}
@@ -417,7 +429,7 @@ export const DataTable: React.FC<DataTableProps> = ({
                     )}
 
                     {showActions && (
-                      <td className="px-4 py-3 whitespace-nowrap text-right">
+                      <td className="sticky right-0 bg-white group-hover:bg-slate-50 shadow-[-6px_0_6px_-6px_rgb(0_0_0/0.15)] px-4 py-3 whitespace-nowrap text-right">
                         <div className="inline-flex items-center gap-1.5 justify-end">
                           {availableTransitions.map((tr) => (
                             <button
@@ -493,7 +505,11 @@ export const DataTable: React.FC<DataTableProps> = ({
                           {canDelete && (
                             <button
                               type="button"
-                              onClick={() => onDeleteRecord(pkVal)}
+                              onClick={() =>
+                                window.confirm(
+                                  `Delete ${pkVal}? Stock and machine changes it made are reversed.`,
+                                ) && onDeleteRecord(pkVal)
+                              }
                               className="p-1.5 rounded-md text-slate-500 hover:text-rose-600 hover:bg-rose-50 transition-colors"
                               title="Delete record"
                             >

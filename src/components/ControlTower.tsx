@@ -416,6 +416,9 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
     );
   }, [towerLayout?.workflowBreakdowns, onlyMyTasks, currentUser.name, currentUser.role, modules]);
 
+  // No steps set up anywhere: drop the empty task panel and give the comments the full row.
+  const anySteps = Object.values(towerLayout?.workflowBreakdowns ?? {}).some((p) => p.length > 0);
+
   const readyMachines = machines.filter((m) => m.status === 'Operational');
   const selectedAsset = machines.find(
     (m) => String(m.machine_code) === selectedAssetCode,
@@ -512,6 +515,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
     const lines = notebookText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const skus = new Set(rawMaterials.map((r) => String(r.sku_code)));
     const usedOn = new Map<string, number>();
+    const needKg = new Map<string, number>();
     const problems: string[] = [];
     const drafts: RecordData[] = [];
     lines.forEach((line, i) => {
@@ -550,8 +554,17 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
         problems.push(`Line ${n}: unknown material ${unknown.join(', ')}`);
         return;
       }
+      const lineKg = Array.isArray(d.materials)
+        ? (d.materials as RecordData[]).map((m) => [String(m.material_sku), Number(m.qty_kg)] as const)
+        : [[String(d.material_sku), Number(d.qty_issued_kg)] as const];
+      for (const [sku, kg] of lineKg) needKg.set(sku, (needKg.get(sku) ?? 0) + (kg || 0));
       drafts.push(d);
     });
+    // Stock is checked for the whole register up front, so a shortage on line 3 can't half-log the shift.
+    for (const [sku, kg] of needKg) {
+      const have = Number(rawMaterials.find((r) => String(r.sku_code) === sku)?.available_stock_kg ?? 0);
+      if (kg > have) problems.push(`${sku}: ${kg} kg asked across the register, only ${have} kg in stock`);
+    }
     if (problems.length > 0) {
       setActionBanner(null);
       setActionError(`Nothing logged. ${problems.join('; ')}.`);
@@ -559,7 +572,8 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
     }
 
     await runSafe(async () => {
-      for (const d of drafts) {
+      const logged: string[] = [];
+      for (const [i, d] of drafts.entries()) {
         const mach = machines.find(
           (m) => String(m.machine_code) === String(d.machine_code ?? ''),
         );
@@ -572,19 +586,30 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                 ? 'MOTHKUR_HANDLOOM'
                 : 'OUTLET-A'),
         );
-        await branchManager.createRecordWithAutomation(
-          batchRef.cfg!,
-          {
-            ...d,
-            ...(isClusters ? { cluster_id: tenantVal } : { outlet_id: tenantVal }),
-            fg_sku: d.fg_sku ?? tapFg,
-            ...(isClusters && !d.artisan_name
-              ? { artisan_name: 'Paper Register Entry' }
-              : {}),
-          },
-          modules,
-          currentUser,
-        );
+        try {
+          const res = await branchManager.createRecordWithAutomation(
+            batchRef.cfg!,
+            {
+              ...d,
+              ...(isClusters ? { cluster_id: tenantVal } : { outlet_id: tenantVal }),
+              fg_sku: d.fg_sku ?? tapFg,
+              ...(isClusters && !d.artisan_name
+                ? { artisan_name: 'Paper Register Entry' }
+                : {}),
+            },
+            modules,
+            currentUser,
+          );
+          logged.push(String(res.savedRecord[batchRef.cfg!.database.primary_key]));
+        } catch (err) {
+          // Say exactly what was saved, so nobody re-enters (and double-books) those lines.
+          setNotebookText(lines.slice(i).join('\n'));
+          throw new Error(
+            `${logged.length ? `Logged ${logged.join(', ')}. ` : ''}Line ${i + 1} not logged: ${
+              err instanceof Error ? err.message : String(err)
+            } The unlogged lines are left in the box.`,
+          );
+        }
       }
       setNotebookText('');
     }, `Logged ${drafts.length} handwritten notebook entries across isolated branches.`);
@@ -634,7 +659,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
   return (
     <div className="space-y-5">
       {/* Control Tower Header */}
-      <div className="bg-slate-900 text-white rounded-2xl p-5 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      <div className="keep-dark bg-slate-900 text-white rounded-2xl p-5 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2">
             <Radar className="w-5 h-5 text-emerald-400" />
@@ -786,7 +811,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
             )}
           </div>
 
-          <div className="p-4 space-y-3 flex-1 overflow-y-auto max-h-[460px]">
+          <div className="p-4 space-y-3 flex-1 overflow-y-auto max-h-[720px]">
             {rawRef.cfg && rawMaterials.map((rm) => {
               const qty = Number(rm.available_stock_kg ?? 0);
               const isLow = rm.stock_status !== 'In_Stock';
@@ -933,7 +958,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
 
         {/* ZONE 2: 2D SHOP FLOOR MACHINES / LOOMS */}
         {isZoneShown('z2') && (
-        <div style={{ order: zoneOrderOf('z2') }} className={`${zoneSpan('z2')} bg-slate-950 text-slate-100 rounded-2xl border border-slate-800 shadow-sm overflow-hidden flex flex-col`}>
+        <div style={{ order: zoneOrderOf('z2') }} className={`${zoneSpan('z2')} keep-dark bg-slate-950 text-slate-100 rounded-2xl border border-slate-800 shadow-sm overflow-hidden flex flex-col`}>
           <div className="px-4 py-3 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Cpu className="w-4 h-4 text-indigo-400" />
@@ -1445,7 +1470,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
             )}
             <div>
               <h3 className="text-sm font-semibold text-slate-900">
-                Frictionless Direct Data Entry (Zero-Confusion Guided Mode)
+                Start a Batch
               </h3>
               <p className="text-[11px] text-slate-500">
                 Tap fixed machine/material names directly or transcribe a shift&apos;s
@@ -1464,7 +1489,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Visual Tap Pad (Zero Typing)
+              Tap Pad
             </button>
             <button
               type="button"
@@ -1475,7 +1500,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Multi-Line Notebook Register
+              Notebook Register
             </button>
           </div>
         </div>
@@ -1682,7 +1707,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
       {/* 3RD-PARTY VENDOR HANDOFF ROUTE (FROM PLACE -> NEXT PLACE), CALL/WHATSAPP CHECK-IN & DELAY ANALYTICS */}
       {(vendorWorksRef.cfg || vendorsRef.cfg) && (
         <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-          <div className="px-5 py-3.5 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3">
+          <div className="keep-dark px-5 py-3.5 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <GitFork className="w-4 h-4 text-sky-400" />
               <div>
@@ -1929,7 +1954,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-900 text-white">
+                                <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded keep-dark bg-slate-900 text-white">
                                   Hop {hop.hopSeq}
                                 </span>
                                 <span className="font-semibold text-slate-800">
@@ -2186,6 +2211,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
 
       {/* MODULAR TASK BREAKDOWN & LIVE COMMENT CENTER */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        {anySteps && (
         <div className="xl:col-span-5 bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden flex flex-col">
           <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -2243,8 +2269,9 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
             )}
           </div>
         </div>
+        )}
 
-        <div className="xl:col-span-7">
+        <div className={anySteps ? 'xl:col-span-7' : 'xl:col-span-12'}>
           <CommentCenter
             comments={
               clusterScope === 'ALL'

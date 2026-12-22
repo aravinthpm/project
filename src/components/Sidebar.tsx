@@ -54,17 +54,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isResetting,
 }) => {
   const canApproveGovernance = ['admin', 'owner'].includes(currentUser.role);
+  const nav = { activeSection, onSelectSection };
   const company = COMPANIES.find((c) => c.id === currentUser.companyId);
 
   // Zero-leak visibility: hide restricted modules completely (no lock icon)
-  const visibleModules = modules.filter((mod) => {
-    const parsed = parseOmd(mod.source);
-    if (!parsed.ok) return currentUser.canConfigureSystem;
-    return parsed.config.access.screen_view.includes(currentUser.role);
-  });
+  const visibleModules = modules
+    .map((mod) => ({ mod, parsed: parseOmd(mod.source) }))
+    .filter(({ parsed }) =>
+      parsed.ok
+        ? parsed.config.access.screen_view.includes(currentUser.role)
+        : currentUser.canConfigureSystem,
+    );
 
   return (
-    <aside className="w-72 shrink-0 bg-slate-900 text-slate-100 flex flex-col border-r border-slate-800 h-screen sticky top-0">
+    <aside className="keep-dark w-72 shrink-0 bg-slate-900 text-slate-100 flex flex-col border-r border-slate-800 h-screen sticky top-0">
       {/* Brand Header */}
       <div className="px-5 py-4 border-b border-slate-800">
         <div className="flex items-center justify-between gap-2">
@@ -115,49 +118,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             Overview
           </div>
           <div className="space-y-1">
-            <button
-              type="button"
-              onClick={() => onSelectSection('dashboard')}
-              className={`w-full text-left px-3 py-2 rounded-xl transition-all flex items-center justify-between border ${
-                activeSection === 'dashboard'
-                  ? 'bg-indigo-600/20 border-indigo-500/50 text-white'
-                  : 'border-transparent text-slate-300 hover:bg-slate-800/60 hover:text-white'
-              }`}
-            >
-              <div className="flex items-center gap-2.5">
-                <LayoutDashboard
-                  className={`w-4 h-4 ${
-                    activeSection === 'dashboard' ? 'text-indigo-400' : 'text-slate-400'
-                  }`}
-                />
-                <span className="text-sm font-medium">Command Center</span>
-              </div>
-              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                DB
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onSelectSection('control_tower')}
-              className={`w-full text-left px-3 py-2 rounded-xl transition-all flex items-center justify-between border ${
-                activeSection === 'control_tower'
-                  ? 'bg-emerald-600/20 border-emerald-500/50 text-white'
-                  : 'border-transparent text-slate-300 hover:bg-slate-800/60 hover:text-white'
-              }`}
-            >
-              <div className="flex items-center gap-2.5">
-                <Monitor
-                  className={`w-4 h-4 ${
-                    activeSection === 'control_tower' ? 'text-emerald-400' : 'text-slate-400'
-                  }`}
-                />
-                <span className="text-sm font-medium">2D Control Tower</span>
-              </div>
-              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                CT
-              </span>
-            </button>
+            <NavItem section="dashboard" label="Command Center" code="DB" icon={LayoutDashboard} {...nav} />
+            <NavItem section="control_tower" label="2D Control Tower" code="CT" icon={Monitor} {...nav} />
           </div>
         </div>
 
@@ -180,8 +142,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
 
           <nav className="space-y-1">
-            {visibleModules.map((mod) => {
-              const parsed = parseOmd(mod.source);
+            {visibleModules.map(({ mod, parsed }) => {
               const meta = parsed.ok ? parsed.config.meta : undefined;
               const isActive =
                 activeSection === 'module' && mod.id === activeModuleId;
@@ -241,104 +202,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
             Data &amp; Migration
           </div>
           <div className="space-y-1">
-            <button
-              type="button"
-              onClick={() => onSelectSection('visual_db')}
-              className={`w-full text-left px-3 py-2 rounded-xl transition-all flex items-center justify-between border ${
-                activeSection === 'visual_db'
-                  ? 'bg-slate-800 border-indigo-500/60 text-white'
-                  : 'border-transparent text-slate-300 hover:bg-slate-800/50 hover:text-white'
-              }`}
-            >
-              <div className="flex items-center gap-2.5">
-                <GitFork
-                  className={`w-4 h-4 ${
-                    activeSection === 'visual_db' ? 'text-indigo-400' : 'text-slate-400'
-                  }`}
-                />
-                <span className="text-sm font-medium">Visual Data Flow</span>
-              </div>
-              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                VF
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onSelectSection('import_export')}
-              className={`w-full text-left px-3 py-2 rounded-xl transition-all flex items-center justify-between border ${
-                activeSection === 'import_export'
-                  ? 'bg-slate-800 border-indigo-500/60 text-white'
-                  : 'border-transparent text-slate-300 hover:bg-slate-800/50 hover:text-white'
-              }`}
-            >
-              <div className="flex items-center gap-2.5">
-                <FileSpreadsheet
-                  className={`w-4 h-4 ${
-                    activeSection === 'import_export'
-                      ? 'text-emerald-400'
-                      : 'text-slate-400'
-                  }`}
-                />
-                <span className="text-sm font-medium">Excel-to-.omd &amp; Tally</span>
-              </div>
-              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                IE
-              </span>
-            </button>
-
+            <NavItem section="visual_db" label="Visual Data Flow" code="VF" icon={GitFork} {...nav} />
+            <NavItem section="import_export" label="Excel-to-.omd & Tally" code="IE" icon={FileSpreadsheet} {...nav} />
             {canApproveGovernance && (
-              <button
-                type="button"
-                onClick={() => onSelectSection('governance')}
-                className={`w-full text-left px-3 py-2 rounded-xl transition-all flex items-center justify-between border ${
-                  activeSection === 'governance'
-                    ? 'bg-slate-800 border-indigo-500/60 text-white'
-                    : 'border-transparent text-slate-300 hover:bg-slate-800/50 hover:text-white'
-                }`}
-              >
-                <div className="flex items-center gap-2.5">
-                  <ShieldCheck
-                    className={`w-4 h-4 ${
-                      activeSection === 'governance' ? 'text-amber-400' : 'text-slate-400'
-                    }`}
-                  />
-                  <span className="text-sm font-medium">Change Approvals</span>
-                </div>
-                <div className="flex items-center gap-1">
-                  {pendingGovernanceCount > 0 && (
-                    <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500 text-slate-950">
-                      {pendingGovernanceCount}
-                    </span>
-                  )}
-                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                    GV
-                  </span>
-                </div>
-              </button>
+              <NavItem
+                section="governance"
+                label="Change Approvals"
+                code="GV"
+                icon={ShieldCheck}
+                badge={pendingGovernanceCount}
+                {...nav}
+              />
             )}
-
-            <button
-              type="button"
-              onClick={() => onSelectSection('logs')}
-              className={`w-full text-left px-3 py-2 rounded-xl transition-all flex items-center justify-between border ${
-                activeSection === 'logs'
-                  ? 'bg-slate-800 border-indigo-500/60 text-white'
-                  : 'border-transparent text-slate-300 hover:bg-slate-800/50 hover:text-white'
-              }`}
-            >
-              <div className="flex items-center gap-2.5">
-                <History
-                  className={`w-4 h-4 ${
-                    activeSection === 'logs' ? 'text-violet-400' : 'text-slate-400'
-                  }`}
-                />
-                <span className="text-sm font-medium">Change &amp; Asset Logs</span>
-              </div>
-              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                LG
-              </span>
-            </button>
+            <NavItem section="logs" label="Change & Asset Logs" code="LG" icon={History} {...nav} />
           </div>
         </div>
       </div>
@@ -364,3 +240,50 @@ export const Sidebar: React.FC<SidebarProps> = ({
     </aside>
   );
 };
+
+function NavItem({
+  section,
+  label,
+  code,
+  icon: Icon,
+  badge = 0,
+  activeSection,
+  onSelectSection,
+}: {
+  section: NavSection;
+  label: string;
+  code: string;
+  icon: React.ComponentType<{ className?: string }>;
+  badge?: number;
+  activeSection: NavSection;
+  onSelectSection: (section: NavSection) => void;
+}) {
+  const active = activeSection === section;
+  return (
+    <button
+      type="button"
+      onClick={() => onSelectSection(section)}
+      aria-current={active ? 'page' : undefined}
+      className={`w-full text-left px-3 py-2 rounded-xl transition-all flex items-center justify-between border ${
+        active
+          ? 'bg-slate-800 border-indigo-500/60 text-white'
+          : 'border-transparent text-slate-300 hover:bg-slate-800/50 hover:text-white'
+      }`}
+    >
+      <div className="flex items-center gap-2.5">
+        <Icon className={`w-4 h-4 ${active ? 'text-indigo-400' : 'text-slate-400'}`} />
+        <span className="text-sm font-medium">{label}</span>
+      </div>
+      <div className="flex items-center gap-1">
+        {badge > 0 && (
+          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500 text-slate-950">
+            {badge}
+          </span>
+        )}
+        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+          {code}
+        </span>
+      </div>
+    </button>
+  );
+}

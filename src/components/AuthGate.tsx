@@ -21,7 +21,7 @@ export const AuthLoginScreen: React.FC<AuthGateProps> = ({ onLogin }) => {
   const users = DEMO_USERS.filter((u) => u.companyId === selectedCompany);
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+    <div className="keep-dark min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
       <div className="w-full max-w-4xl space-y-7">
         <div className="text-center space-y-3">
           <div className="w-12 h-12 rounded-2xl bg-indigo-600 flex items-center justify-center mx-auto shadow-lg shadow-indigo-500/20">

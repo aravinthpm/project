@@ -50,7 +50,7 @@ export const GovernanceQueue: React.FC<GovernanceQueueProps> = ({
             >
               <div className="space-y-1.5 text-xs">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-slate-900 text-white">
+                  <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded keep-dark bg-slate-900 text-white">
                     {req.id}
                   </span>
                   <span className="font-mono font-semibold text-slate-800">

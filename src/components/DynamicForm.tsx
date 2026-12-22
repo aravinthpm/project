@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   AlertTriangle,
   Check,
@@ -397,8 +398,25 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
   const [quickText, setQuickText] = useState('');
   const [quickFeedback, setQuickFeedback] = useState<string | null>(null);
   const fieldRefs = useRef<Record<string, HTMLElement | null>>({});
+  // The entry form starts folded so the records list is on screen; the choice is remembered.
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem('omd_entry_open') !== '1';
+    } catch {
+      return true;
+    }
+  });
+  const setOpen = (open: boolean) => {
+    setCollapsed(!open);
+    try {
+      localStorage.setItem('omd_entry_open', open ? '1' : '0');
+    } catch {
+      // private mode: lasts for this page only
+    }
+  };
 
   const isEdit = Boolean(editingRecord);
+  const expanded = !collapsed || isEdit || Boolean(clonedDraft);
   const canCreate = config.access.can_create.includes(currentRole);
   const canEdit = config.access.can_edit.includes(currentRole);
 
@@ -483,16 +501,22 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
     [config.schema, currentRole, computedDraft, currentUser],
   );
 
-  // Alt+1..9 jump shortcuts + Ctrl+Enter submit
+  // Alt+N new entry, Alt+1..9 jump to a field, Ctrl+Enter submit.
+  // e.code, not e.key: on a Mac, Alt+1 types "¡".
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.altKey && e.key >= '1' && e.key <= '9') {
-        const idx = Number(e.key) - 1;
-        const targetField = visibleFields[idx];
-        if (targetField) {
-          e.preventDefault();
-          fieldRefs.current[targetField.name]?.focus();
-        }
+      const digit = /^Digit([1-9])$/.exec(e.code)?.[1];
+      const targetField = e.altKey
+        ? e.code === 'KeyN'
+          ? visibleFields[0]
+          : digit
+            ? visibleFields[Number(digit) - 1]
+            : undefined
+        : undefined;
+      if (targetField) {
+        e.preventDefault();
+        flushSync(() => setOpen(true));
+        fieldRefs.current[targetField.name]?.focus();
       } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         const activeTag = document.activeElement?.tagName;
         if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') {
@@ -717,7 +741,13 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
       className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden"
     >
       <div className="px-5 py-3.5 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={isEdit || Boolean(clonedDraft)}
+          onClick={() => setOpen(!expanded)}
+          aria-expanded={expanded}
+          className="flex items-center gap-2 text-left disabled:cursor-default"
+        >
           {isGovernanceMode ? (
             <ShieldAlert className="w-4 h-4 text-amber-600" />
           ) : isEdit ? (
@@ -725,7 +755,7 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
           ) : (
             <PlusCircle className="w-4 h-4 text-indigo-600" />
           )}
-          <h2 className="text-sm font-semibold text-slate-800">
+          <span className="text-sm font-semibold text-slate-800">
             {isGovernanceMode
               ? `Propose @governance Change Request: ${String(
                   editingRecord?.[config.database.primary_key] ?? '',
@@ -735,12 +765,17 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
                     editingRecord?.[config.database.primary_key] ?? '',
                   )}`
                 : `New Entry — ${config.meta?.title ?? config.database.store}`}
-          </h2>
-        </div>
+          </span>
+          {!isEdit && !clonedDraft && (
+            <ChevronDown
+              className={`w-4 h-4 text-slate-400 transition-transform ${expanded ? 'rotate-180' : ''}`}
+            />
+          )}
+        </button>
 
         <div className="flex items-center gap-2">
           <span className="hidden md:inline-block text-[10px] font-mono text-slate-400">
-            Alt+1..9 jump · Enter next · Ctrl+Enter save
+            Alt+N new · Alt+1..9 field · Enter next · Ctrl+Enter save
           </span>
           {isEdit && (
             <button
@@ -755,6 +790,7 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
         </div>
       </div>
 
+      <div hidden={!expanded}>
       {/* Zero-Burden Quick Capture & Repeat-Last Presets */}
       {!isEdit && (
         <div className="px-5 py-3 bg-indigo-50/50 border-b border-indigo-100 space-y-2">
@@ -1412,6 +1448,7 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
               ? 'Save Changes'
               : 'Create Record'}
         </button>
+      </div>
       </div>
     </form>
   );

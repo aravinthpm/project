@@ -87,7 +87,7 @@ export const DiagnosticHistoryView: React.FC<DiagnosticHistoryViewProps> = ({
               <div key={entry.id} className="p-5 space-y-2 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <span className="font-mono font-bold px-2 py-0.5 rounded bg-slate-900 text-white">
+                    <span className="font-mono font-bold px-2 py-0.5 rounded keep-dark bg-slate-900 text-white">
                       {entry.recordId}
                     </span>
                     <span className="font-semibold text-slate-800">

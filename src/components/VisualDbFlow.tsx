@@ -372,7 +372,7 @@ export const VisualDbFlow: React.FC<VisualDbFlowProps> = ({
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
         {/* Left: Visual Node & Edge Canvas */}
-        <div className="xl:col-span-7 bg-slate-950 rounded-2xl border border-slate-800 overflow-auto relative shadow-inner">
+        <div className="xl:col-span-7 keep-dark bg-slate-950 rounded-2xl border border-slate-800 overflow-auto relative shadow-inner">
           <div className="relative min-w-[520px]" style={{ height: canvasHeight }}>
             {/* SVG Edges */}
             <svg

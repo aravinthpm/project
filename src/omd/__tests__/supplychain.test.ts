@@ -212,3 +212,111 @@ describe('the LANG.md worked example (customer returns) runs as written', () => 
     expect(Number((await row('finished_goods', 'FG-001')).available_pcs)).toBe(fgBefore + 8);
   });
 });
+
+describe('corrections and deletes keep the stock ledger whole', () => {
+  const rmStock = async (sku: string) => Number((await row('raw_materials', sku)).available_stock_kg);
+  const machine = async (code: string) =>
+    (await branchManager.readBranchSnapshot(cfg('machines'))).find((m) => m.machine_code === code)!;
+  const startBatch = () =>
+    branchManager.createRecordWithAutomation(
+      cfg('daily_batch_log'),
+      { machine_code: 'CH-01', materials: [{ material_sku: 'RM-001', qty_kg: 20 }], fg_sku: 'FG-001' },
+      modules,
+      supervisor,
+    );
+  const edit = (rec: RecordData, who = admin) =>
+    branchManager.updateRecordWithAutomation(cfg('daily_batch_log'), rec, who, undefined, 'daily_batch_log', modules);
+
+  it('re-posts raw stock when the material issued on a running batch is corrected', async () => {
+    const rm1 = await rmStock('RM-001');
+    const rm4 = await rmStock('RM-004');
+    const { savedRecord: batch } = await startBatch();
+    expect(await rmStock('RM-001')).toBe(rm1 - 20);
+    await edit({
+      ...batch,
+      materials: [
+        { material_sku: 'RM-001', qty_kg: 25 },
+        { material_sku: 'RM-004', qty_kg: 5 },
+      ],
+    });
+    expect(await rmStock('RM-001')).toBe(rm1 - 25);
+    expect(await rmStock('RM-004')).toBe(rm4 - 5);
+
+    // The machine it holds can't be swapped: CH-01 would stay Busy forever.
+    await expect(edit({ ...(await row('daily_batch_log', String(batch.batch_id))), machine_code: 'TR-04' })).rejects.toThrow(
+      /can't change from CH-01/,
+    );
+
+    // Only admin may delete; deleting puts the material back and frees the machine.
+    await expect(
+      branchManager.deleteRecord(cfg('daily_batch_log'), String(batch.batch_id), owner, modules),
+    ).rejects.toThrow(/cannot delete/);
+    expect((await machine('CH-01')).status).toBe('Busy');
+    await branchManager.deleteRecord(cfg('daily_batch_log'), String(batch.batch_id), admin, modules);
+    expect(await rmStock('RM-001')).toBe(rm1);
+    expect(await rmStock('RM-004')).toBe(rm4);
+    expect((await machine('CH-01')).status).toBe('Operational');
+  });
+
+  it('deleting a dispatched order returns its pieces; a copied draft cannot fake a posting', async () => {
+    const fg = async () => Number((await row('finished_goods', 'FG-002')).available_pcs);
+    const start = await fg();
+    const { savedRecord: order } = await branchManager.createRecordWithAutomation(
+      cfg('outlet_sales'),
+      { fg_sku: 'FG-002', customer_name: 'Delete Test', qty_pcs: 30, unit_price_inr: 9, _posted_triggers: ['deduct_fg_on_dispatch'] },
+      modules,
+      owner,
+    );
+    expect(order._posted_triggers).toEqual([]);
+    await branchManager.deleteRecord(cfg('outlet_sales'), String(order.order_id), admin, modules);
+    expect(await fg()).toBe(start); // never shipped, so nothing to return
+
+    const { savedRecord: o2 } = await branchManager.createRecordWithAutomation(
+      cfg('outlet_sales'),
+      { fg_sku: 'FG-002', customer_name: 'Delete Test', qty_pcs: 30, unit_price_inr: 9 },
+      modules,
+      owner,
+    );
+    await run('outlet_sales', o2, 'dispatch_order', owner);
+    expect(await fg()).toBe(start - 30);
+    await branchManager.deleteRecord(cfg('outlet_sales'), String(o2.order_id), admin, modules);
+    expect(await fg()).toBe(start);
+  });
+
+  it('Excel import obeys can_create like the form does', async () => {
+    await expect(
+      branchManager.bulkImportRecords(cfg('expenses_ledger'), [{ category: 'Rent', amount_inr: 1 }], supervisor),
+    ).rejects.toThrow(/cannot create/);
+  });
+
+  it('a change request needs a second person to approve it', async () => {
+    const c = cfg('daily_batch_log');
+    const mod = modules.find((m) => m.id === 'daily_batch_log')!;
+    const done = await row('daily_batch_log', 'BTH-2026-0001');
+    const req = await branchManager.submitGovernanceChangeRequest(
+      mod,
+      c,
+      done,
+      { ...done, good_output_pcs: 2430 },
+      'Recount',
+      owner,
+    );
+    await expect(branchManager.resolveGovernanceRequest(req.id, 'approved', owner, modules)).rejects.toThrow(
+      /another approver/,
+    );
+    await expect(
+      branchManager.resolveGovernanceRequest(req.id, 'approved', supervisor, modules),
+    ).rejects.toThrow(/cannot review/);
+    const fgBefore = Number((await row('finished_goods', 'FG-001')).available_pcs);
+    await branchManager.resolveGovernanceRequest(req.id, 'approved', admin, modules);
+    expect(Number((await row('finished_goods', 'FG-001')).available_pcs)).toBe(fgBefore - 10);
+  });
+});
+
+describe('seeded history', () => {
+  it('deleting the seeded invoiced order returns the pieces it shipped', async () => {
+    const before = Number((await row('finished_goods', 'FG-001')).available_pcs);
+    await branchManager.deleteRecord(cfg('outlet_sales'), 'INV-2026-0001', admin, modules);
+    expect(Number((await row('finished_goods', 'FG-001')).available_pcs)).toBe(before + 2500);
+  });
+});

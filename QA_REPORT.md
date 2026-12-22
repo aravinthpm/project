@@ -105,7 +105,7 @@ Verified after the fixes: `npm test` 28/28 (6 new tests in `access.test.ts`), `n
 ### Left as is (by design)
 
 - Apex machines have no `@tenancy`, so they count as shared, and the scope switcher shows them under every plant. Add `@tenancy` to the machines module if they should be per-plant.
-- `bulkImportRecords` (Excel import) does not check `can_create` yet.
+- `bulkImportRecords` (Excel import) does not check `can_create` yet. *(Fixed in the QA pass below.)*
 
 ---
 
@@ -180,5 +180,111 @@ The second pass walked the full cycle (buy → receive → issue → make → QC
 6. **No customer returns or supplier rejections.** The worked example in LANG.md §9 is a ready starting point for returns.
 7. **`decrement` triggers stop at 0** instead of failing. Every stock-out path now has a constraint in front of it, but a future module without one would hide an oversell.
 8. **`lock_editing_in` only bites with `@governance`.** Received POs and other locked records without governance can still be edited (payments need this). A per-field lock would be cleaner.
-9. **Excel import** neither checks `can_create` nor goes through the workflow. That's useful for migrating history, but it should be admin-only.
+9. **Excel import** doesn't go through the workflow. It now checks `can_create` (fixed in the QA pass below). Bypassing the workflow is useful for migrating history, but import should probably be admin-only.
 10. **Partial payments.** "Partial" exists as a status but there is no amount-received field, so receivables can't be aged correctly.
+
+---
+
+# QA pass: bugs, redundancy, speed of use, light/dark mode
+
+- **Branch:** `qa-efficiency-theme`, on top of `supply-chain-review` (PR #4)
+- **Date:** 2026-12-22
+- **Method:**
+  - Read the engine and every screen.
+  - Screenshot tour of every page for all 7 demo users, in light and dark mode, with console capture.
+  - Scripted browser runs of each fixed flow.
+  - New engine tests, each checked to fail on the old code.
+
+## Verdict
+
+The supply-chain pass made the normal flows honest. This pass went after the *correction* paths: edit, clone, delete and approve. That is where a real plant's stock goes wrong, and four of them could still move stock in ways nobody could see. Those are now fixed in the engine.
+
+The screens were also slower to work with than they needed to be:
+
+- On module pages the records table started about 1,000 px down, below a full-screen entry form.
+- Row actions sat off-screen at the right of wide tables.
+- The Command Center repeated half of the sidebar and the Control Tower.
+
+All three are fixed, and the app has a light/dark toggle.
+
+## Bugs fixed (most severe first)
+
+| # | Bug | Fix |
+|---|---|---|
+| 1 | **Delete left stock and machines wrong.** Deleting a running batch kept its raw material deducted and its machine Busy for good, and deleting a dispatched order didn't return its pieces. The engine also didn't check `can_delete` (only the button was hidden), and one click deleted with no confirmation. | Delete now checks `can_delete`, asks for confirmation, and **reverses everything the record posted**: material returns, the machine is freed, and shipped pieces go back to stock. |
+| 2 | **Correcting the material on a running batch didn't move stock.** Changing 20 kg to 25 kg, or adding a second material, left raw stock at the old figure. | The old lines are put back and the new lines are issued. |
+| 3 | **A posted record could be re-pointed.** Moving a running batch to another machine left the first machine Busy and the new one free. Changing the FG of a completed batch sent later corrections to the wrong product. | A field that a posted trigger matched on is frozen, and the error says what to do instead (delete and re-enter). |
+| 4 | **Change approvals had no checker.** The engine let any role approve (the UI hid the button but didn't enforce it), a requester could approve their own change, and approvals skipped constraints, so an approved recount could exceed what the material can make. | Approvals need an `approver_roles` role and a second person (maker-checker). They also run the `update` constraints, and `output_within_material` now also runs on update. |
+| 5 | **Clone copied what it shouldn't.** Cloning a paid invoice created a new invoice already marked Paid, and a clone carried the source's postings and timestamps. | A clone copies only what a person types. Payment status resets, and the engine starts every new record with its own posting list. |
+| 6 | **Switching modules quickly could show one module's rows under another's columns.** A slow load could also overwrite the module you'd switched to, and every switch logged a React duplicate-key warning. | Rows are tagged with their module, and late results are dropped. 0 warnings now. |
+| 7 | **The Notebook Register could half-log a shift.** Stock was checked line by line as each batch saved, so a shortage on line 3 left lines 1–2 saved behind a generic error, inviting a double entry. | It now checks **total kg per material across the whole register** before saving anything. If the engine still refuses a line, the message lists exactly what was logged and leaves only the unlogged lines in the box. |
+| 8 | **Failures looked like successes.** "Could not mark X as Paid" appeared in the green success banner, a failed workflow action used a blocking browser alert, and a failed approval showed nothing at all. | One red error banner, announced to screen readers (`role="alert"`). |
+| 9 | **Excel import ignored `can_create`.** | Enforced. The import screen shows the refusal. |
+| 10 | **The activity feed carried over between users.** After a user switch in the same tab, the DB Inspector showed the previous user's record IDs and changed values, including the other tenant's. | The feed is cleared on every user switch. The .omd Studio and DB Inspector tabs are admin-only. |
+| 11 | **Alt+1…9 field shortcuts did nothing on a Mac** (Alt+digit types a symbol there). | Keys are matched by position, so they work on every keyboard. |
+| 12 | **Std material 0.025 kg/pc showed as 0.03.** | Shown to 3 decimals. |
+| 13 | **Control Tower zone 1 hid the PO "Receive & Restock" button** inside a 460 px scroll box, with empty space below it. | The box can now grow to 720 px. |
+| 14 | A `state_changed` trigger would post again if a record re-entered a state. None of the demo flows do this; a new module could. | A posting happens once per record. |
+
+## Redundancy removed
+
+- **Command Center:** removed the hero buttons that repeated the sidebar (Control Tower, Visual DB Flow, Excel-to-.omd), the vendor scorecard and comment feed (both also on the Control Tower, next to the handoffs they belong to), and the 9-card "Operational Ledgers" grid that repeated the sidebar list. It is now alerts, KPIs and approvals. About 280 lines came out of `Dashboard.tsx`.
+- **Module header:** there were two copies of the Workspace / .omd Studio / DB Inspector switcher, one for each screen size. Now there is one, shown only to admins.
+- **Sidebar:** six copy-pasted nav buttons became one `NavItem`, and each module is parsed once per render instead of twice.
+- **App:** five copies of the "open a module" logic became one `openModule`. This also fixes a table filter that stuck around when you jumped in from the Command Center.
+- **Control Tower:** the "Task Breakdown (0)" panel is hidden when no steps are set up.
+- **Wording:** "Frictionless Direct Data Entry (Zero-Confusion Guided Mode)" is now "Start a Batch", and "Stored Records" is now "Records". The save banner says "Saved BTH-2026-0005" instead of naming the database branch.
+
+## Faster to work with
+
+- **Records first:** on Daily Batch Log the table now starts at 390 px instead of about 1,100 px.
+  - The entry form starts folded. Click its header or press **Alt+N** to open it.
+  - The open/folded choice is remembered.
+  - Edit and Clone open it automatically.
+- **Sort by any column:** click a header (ascending, descending, back to default).
+- **Row actions pinned to the right edge,** so Receive, Dispatch and Complete are always on screen.
+- **Workflow prompts name the action and the record,** e.g. "Receive & Restock PO-2026-0002: Received Qty (kg)", instead of a bare field label.
+
+## Light and dark mode
+
+- A sun/moon button in the top bar switches between light and dark.
+- The first visit follows the system setting; after that the choice is saved.
+- A tiny script in `index.html` applies the theme before first paint, so dark mode never flashes white.
+- **How it works:** `src/index.css` remaps the colour palette under `.dark`. Slate is inverted, pale tints become dark tints, and deep text shades become light ones. No component needed new classes.
+- Panels designed dark in both themes (sidebar, shop-floor map, code editor, ID chips) carry a `keep-dark` class that keeps their original look.
+- **For new screens:** write the usual light-theme classes. Add `keep-dark` only to a panel that should stay dark in both modes.
+
+## Verification
+
+- **Unit tests:** 55 → **60**. The new tests cover:
+  - re-posting edited material lines
+  - the frozen machine
+  - delete permission and reversal for a batch and an order
+  - an empty posting list on a copied draft
+  - maker-checker
+  - the import permission
+  - deleting a seeded invoiced order (seed records now note what they already posted)
+
+  The ledger tests fail on the previous engine.
+- `npx tsc --noEmit` is clean, and `npm run build` passes (chunk-size warning only).
+- **Browser, new checks:** 18/18 for this pass and 2/2 for the register-wide stock check:
+  - theme persistence
+  - rapid module switching
+  - folded form and Alt+N
+  - sorting
+  - pinned actions
+  - delete returning 45 kg of RM-004 and freeing CG-02
+  - the red error banner
+  - the Notebook Register stock check
+- **Browser, earlier suites:** still pass. Login 21/21, flow verification 29/29, supply chain 7/7, and the Control Tower renders for all 7 users.
+- **Screenshot tour:** every page for all 7 users, in both light and dark mode: **0 console errors or warnings**.
+
+## Still open
+
+The ten items in "Still open" above stand, except that Excel import now checks `can_create`. New from this pass:
+
+1. After a deleted batch, the machine's "last batch" note reads "Completed BTH-…". Stock and status are right; only the note is wrong.
+2. A `decrement` that would go below zero still stops at 0 (item 7 above). Re-posting an edit can hit this: raising a running batch's material above what's in stock is clamped instead of refused.
+3. In dark mode, the pinned actions cell doesn't take the row's hover tint.
+4. `SEED_VERSION` is now 8, so merging re-seeds everyone's local demo data.
+

@@ -115,6 +115,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
   field "unit_weight_kg" {
     label: "Std Material / pc (kg)"
     db_type: "float"
+    precision: 3
     ui_input: "number_box"
     tier: "static"
     show_in_form: false
@@ -290,7 +291,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     error_message: "Pick the finished good this batch makes before completing it, or the output has nowhere to go."
   }
   rule "output_within_material" {
-    on: ["complete_batch", "accept_qc"]
+    on: ["complete_batch", "accept_qc", "update"]
     when: "this.scrap_pct < 0"
     error_message: "Good output is more than the issued material can make at the standard weight per piece. Recount, or fix the FG standard."
   }
@@ -1024,6 +1025,7 @@ export const FINISHED_GOODS_OMD = `@meta {
   field "unit_weight_kg" {
     label: "Std Material / pc (kg)"
     db_type: "float"
+    precision: 3
     ui_input: "number_box"
     tier: "static"
     placeholder: "e.g., 0.020 for an M8x30 bolt"
@@ -1876,6 +1878,7 @@ export const CL_BATCH_LOG_OMD = `@meta {
   field "unit_weight_kg" {
     label: "Std Material / pc (kg)"
     db_type: "float"
+    precision: 3
     ui_input: "number_box"
     tier: "static"
     show_in_form: false
@@ -1985,7 +1988,7 @@ export const CL_BATCH_LOG_OMD = `@meta {
     error_message: "Pick the product this batch makes before completing it."
   }
   rule "output_within_material" {
-    on: ["complete_cluster_batch"]
+    on: ["complete_cluster_batch", "update"]
     when: "this.scrap_pct < 0"
     error_message: "More pieces than the material issued can make at the standard material per piece. Recount, or fix the product standard."
   }
@@ -2655,6 +2658,7 @@ export const CL_FINISHED_GOODS_OMD = `@meta {
   field "unit_weight_kg" {
     label: "Std Material / pc (kg)"
     db_type: "float"
+    precision: 3
     ui_input: "number_box"
     tier: "static"
     placeholder: "e.g., 0.55 for a cotton saree"
@@ -3389,6 +3393,8 @@ const SEED_OUTLET_SALES: RecordData[] = [
     payment_status: 'Paid',
     paid_at: isoAgo(720),
     status: 'Invoiced',
+    // Shipped before it was invoiced: lets a delete return its pieces.
+    _posted_triggers: ['deduct_fg_on_dispatch'],
     created_by: 'usr_owner',
   },
   {
@@ -4087,7 +4093,7 @@ const DEFAULT_APEX_WORKFLOW_PHASES: WorkflowPhaseTemplate[] = [
   },
 ];
 
-const SEED_VERSION = 7;
+const SEED_VERSION = 8;
 
 let activeSeedPromise: Promise<OmdModuleRecord[]> | null = null;
 

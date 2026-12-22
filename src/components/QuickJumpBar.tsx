@@ -171,7 +171,7 @@ export const QuickJumpBar: React.FC<QuickJumpBarProps> = ({
                   }`}
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded-md bg-slate-900 text-white shrink-0">
+                    <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded-md keep-dark bg-slate-900 text-white shrink-0">
                       {t.code}
                     </span>
                     <div className="min-w-0">
