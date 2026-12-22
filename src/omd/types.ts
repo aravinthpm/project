@@ -117,6 +117,8 @@ export interface ConstraintRule {
   when: string;
   error_message: string;
   for_each?: string;
+  /** When the rule is checked: "create", "update" and/or transition names. Absent = create + update. */
+  on?: string[];
 }
 
 export interface WorkflowTransition {

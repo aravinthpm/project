@@ -1,0 +1,160 @@
+# Customer returns (RMA): goods come back, get inspected, and only good pieces go back on the shelf.
+@meta {
+  title: "Customer Returns (RMA)"
+  code: "RT"
+  icon: "Undo2"
+  category: "Sales & CA"
+  schema_version: 1
+  description: "Returned pieces are inspected before any of them re-enter finished goods stock"
+}
+
+@tenancy {
+  mode: "strict_wall"
+  tenant_field: "outlet_id"
+  parent_rollup_roles: ["admin", "owner"]
+}
+
+@database {
+  branch: "returns_branch"
+  store: "returns"
+  primary_key: "rma_id"
+  auto_id_format: "RMA-{YYYY}-{SEQ:4}"
+}
+
+@access {
+  roles: ["admin", "owner", "outlet_manager"]
+  screen_view: ["admin", "owner", "outlet_manager"]
+  can_create: ["admin", "owner", "outlet_manager"]
+  can_edit: ["admin", "owner"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "rma_id" {
+    label: "RMA No."
+    db_type: "string"
+    ui_input: "readonly_badge"
+  }
+  field "outlet_id" {
+    label: "Outlet"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["OUTLET-A", "OUTLET-B"]
+    default: "OUTLET-A"
+  }
+  field "order_id" {
+    label: "Original Invoice"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    required: true
+  }
+  field "fg_sku" {
+    label: "Finished Good"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+  }
+  field "qty_returned_pcs" {
+    label: "Qty Returned (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    min: 1
+    required: true
+  }
+  field "reason" {
+    label: "Reason"
+    db_type: "enum"
+    ui_input: "dropdown"
+    options: ["Thread_Damage", "Wrong_Item", "Plating_Defect", "Excess_Qty"]
+    default: "Thread_Damage"
+  }
+  field "qty_restock_pcs" {
+    label: "Passed Inspection (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    min: 0
+    show_in_form: false
+  }
+  field "reject_pct" {
+    label: "Rejected %"
+    db_type: "computed_float"
+    ui_input: "live_formula_pill"
+    formula: "((qty_returned_pcs - qty_restock_pcs) / qty_returned_pcs) * 100"
+    compute_when: "qty_restock_pcs >= 0"
+    precision: 1
+    alert_if: "> 20"
+  }
+  field "status" {
+    label: "Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    options: ["Received", "Inspected"]
+    default: "Received"
+  }
+}
+
+@correlations {
+  link "order_id" {
+    target_branch: "sales_branch"
+    target_store: "outlet_orders"
+    key_field: "order_id"
+    display_field: "customer_name"
+    subtext_field: "fg_sku"
+    filter: "status != 'Draft'"
+    auto_fill {
+      fg_sku: "fg_sku"
+    }
+  }
+}
+
+@constraints {
+  rule "no_more_than_shipped" {
+    when: "this.qty_returned_pcs > lookup.order_id.qty_pcs"
+    error_message: "More pieces are coming back than were shipped on this invoice."
+  }
+  rule "restock_within_return" {
+    on: ["inspect"]
+    when: "this.qty_restock_pcs > this.qty_returned_pcs"
+    error_message: "You cannot restock more pieces than came back."
+  }
+}
+
+@workflow {
+  state_field: "status"
+  initial: "Received"
+  lock_editing_in: ["Inspected"]
+  transition "inspect" {
+    from: "Received"
+    to: "Inspected"
+    label: "Inspect & Restock"
+    allowed_roles: ["admin", "owner"]
+    requires: ["qty_restock_pcs"]
+  }
+}
+
+@automation {
+  trigger "restock_good_pieces" {
+    on: "state_changed"
+    when: "this.status == 'Inspected'"
+    target_branch: "fg_branch"
+    target_store: "finished_goods"
+    match_key: "fg_sku == this.fg_sku"
+    action: "increment"
+    target_field: "available_pcs"
+    by_value: "this.qty_restock_pcs"
+  }
+}
+
+@views {
+  kpi "Open Returns" {
+    aggregate: "COUNT(rma_id)"
+    filter: "status == 'Received'"
+  }
+  kpi "Pieces Back in Stock" {
+    aggregate: "SUM(qty_restock_pcs)"
+    unit: "pcs"
+  }
+  default_sort: "rma_id desc"
+  exports: ["csv", "json"]
+}

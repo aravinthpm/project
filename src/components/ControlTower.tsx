@@ -224,6 +224,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
   // Selected material SKU -> kg for the batch being started.
   const [tapLines, setTapLines] = useState<Record<string, number>>({});
   const [outputDraft, setOutputDraft] = useState<Record<string, string>>({});
+  const [receiveDraft, setReceiveDraft] = useState<Record<string, string>>({});
   const [tapFg, setTapFg] = useState<string>('');
   const [tapArtisan, setTapArtisan] = useState<string>('');
 
@@ -837,6 +838,9 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                   const isReceived = po.po_status === 'Received';
                   const isUnpaid = po.payment_status !== 'Paid';
                   const receiveTr = isClusters ? 'receive_cl_po' : 'receive_po';
+                  const poId = String(po.po_id);
+                  // Book what was weighed in at the gate, not what was ordered.
+                  const receivedKg = receiveDraft[poId] ?? String(po.ordered_qty_kg ?? '');
                   return (
                     <div
                       key={String(po.po_id)}
@@ -865,32 +869,46 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                         </span>
                       </div>
                       <div className="text-slate-600 truncate">
-                        {String(po.material_sku)} · {String(po.ordered_qty_kg)}kg ·{' '}
-                        {String(po.supplier_name)}
+                        {String(po.material_sku)} · {String(po.ordered_qty_kg)}kg
+                        {isReceived && po.received_qty_kg !== undefined
+                          ? ` (rcvd ${String(po.received_qty_kg)}kg)`
+                          : ''}{' '}
+                        · {String(po.supplier_name)}
                       </div>
                       <div className="text-[10px] text-slate-500">
                         ETA: {formatShortTime(po.expected_delivery_at)}
                       </div>
                       <div className="flex flex-wrap gap-1.5 pt-1">
-                        {!isReceived && canRun(poRef.cfg, receiveTr, po) && (
+                        {!isReceived && canRun(poRef.cfg, receiveTr, po) && (<>
+                          <input
+                            type="number"
+                            min="0.1"
+                            step="0.1"
+                            value={receivedKg}
+                            onChange={(e) =>
+                              setReceiveDraft((prev) => ({ ...prev, [poId]: e.target.value }))
+                            }
+                            aria-label={`Kg received against ${poId}`}
+                            title="Weighed-in kg at the gate"
+                            className="w-16 px-1.5 py-1 text-[10px] border border-slate-300 rounded bg-white font-mono"
+                          />
                           <button
                             type="button"
-                            disabled={busyOp}
+                            disabled={busyOp || !(Number(receivedKg) > 0)}
                             onClick={() =>
                               void handleTransition(
                                 poRef.cfg,
                                 po,
                                 receiveTr,
-                                `Received ${String(po.po_id)} & added ${String(
-                                  po.ordered_qty_kg,
-                                )}kg to stock.`,
+                                `Received ${poId} & added ${receivedKg}kg to stock.`,
+                                { received_qty_kg: Number(receivedKg) },
                               )
                             }
                             className="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-semibold"
                           >
                             Receive &amp; Restock
                           </button>
-                        )}
+                        </>)}
                         {isUnpaid && can(poRef.cfg, 'can_edit') && (
                           <button
                             type="button"
@@ -1125,9 +1143,12 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                 .filter((b) => b.status !== 'Completed')
                 .map((b) => {
                   const isHold = b.status === 'QC_Hold';
+                  // Apex: a held lot is released by QC (owner/admin), not by the floor.
                   const completeTr = isClusters
                     ? 'complete_cluster_batch'
-                    : 'complete_batch';
+                    : isHold
+                      ? 'accept_qc'
+                      : 'complete_batch';
                   const holdTr = isClusters ? 'hold_qc' : 'flag_qc_hold';
                   const batchId = String(b.batch_id);
                   const output =
@@ -1196,7 +1217,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                           }
                           className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold"
                         >
-                          Complete &amp; Stock FG
+                          {completeTr === 'accept_qc' ? 'QC Accept & Stock FG' : 'Complete & Stock FG'}
                         </button>
                         </>)}
                         {!isHold && canRun(batchRef.cfg, holdTr, b) && (
@@ -1719,6 +1740,14 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                 if (!(Number.isInteger(qtySent) && qtySent > 0)) {
                   setActionBanner(null);
                   setActionError('Qty sent must be a whole number above 0.');
+                  return;
+                }
+                const made = Number(
+                  batches.find((b) => String(b.batch_id) === newHopBatch)?.good_output_pcs,
+                );
+                if (made > 0 && qtySent > made) {
+                  setActionBanner(null);
+                  setActionError(`Only ${made} good pcs were made in ${newHopBatch}. You can't send ${qtySent}.`);
                   return;
                 }
                 const vObj = vendors.find((v) => String(v.vendor_code) === newHopVendor);

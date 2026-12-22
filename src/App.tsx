@@ -309,6 +309,7 @@ export function App() {
           currentUser,
           staticChangeReason,
           activeModule.id,
+          modules,
         )
       : await branchManager.createRecordWithAutomation(
           config,

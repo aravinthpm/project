@@ -23,7 +23,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
   code: "BL"
   icon: "Factory"
   category: "Production"
-  schema_version: 4
+  schema_version: 5
   description: "Time-stamped fastener batch logging with static spec snapshots, busy-machine lock & FG output sync"
 }
 
@@ -112,6 +112,14 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     show_in_form: true
     show_in_table: true
   }
+  field "unit_weight_kg" {
+    label: "Std Material / pc (kg)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    show_in_form: false
+    show_in_table: true
+  }
   field "good_output_pcs" {
     label: "Good Output (pcs)"
     db_type: "integer"
@@ -127,8 +135,8 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     db_type: "computed_float"
     ui_input: "live_formula_pill"
     tier: "dynamic"
-    formula: "((qty_issued_kg * 100 - good_output_pcs) / (qty_issued_kg * 100)) * 100"
-    compute_when: "good_output_pcs > 0"
+    formula: "((qty_issued_kg - good_output_pcs * unit_weight_kg) / qty_issued_kg) * 100"
+    compute_when: "good_output_pcs > 0 && unit_weight_kg > 0"
     precision: 2
     alert_if: "> 5.0"
     show_in_form: true
@@ -157,6 +165,14 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     label: "Completed At"
     db_type: "datetime"
     ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "run_hours" {
+    label: "Machine Hours"
+    db_type: "float"
+    ui_input: "number_box"
     tier: "dynamic"
     show_in_form: false
     show_in_table: true
@@ -250,18 +266,33 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     key_field: "fg_sku"
     display_field: "item_name"
     subtext_field: "available_pcs"
+    auto_fill {
+      unit_weight_kg: "unit_weight_kg"
+    }
   }
 }
 
 @constraints {
   rule "prevent_busy_machine" {
+    on: ["create"]
     when: "lookup.machine_code.status != 'Operational'"
     error_message: "Selected machine is Busy or in Maintenance. Complete its active batch first."
   }
   rule "prevent_stock_overdraw" {
+    on: ["create"]
     for_each: "materials"
     when: "this.qty_kg > lookup.material_sku.available_stock_kg"
     error_message: "Cannot issue more raw material (kg) than available in inventory."
+  }
+  rule "fg_required_to_complete" {
+    on: ["complete_batch", "accept_qc"]
+    when: "!this.fg_sku"
+    error_message: "Pick the finished good this batch makes before completing it, or the output has nowhere to go."
+  }
+  rule "output_within_material" {
+    on: ["complete_batch", "accept_qc"]
+    when: "this.scrap_pct < 0"
+    error_message: "Good output is more than the issued material can make at the standard weight per piece. Recount, or fix the FG standard."
   }
 }
 
@@ -282,10 +313,17 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     allowed_roles: ["admin", "owner"]
   }
   transition "complete_batch" {
-    from: ["Running", "QC_Hold"]
+    from: ["Running"]
     to: "Completed"
     label: "Complete & Stock FG"
     allowed_roles: ["admin", "owner", "floor_supervisor"]
+    requires: ["good_output_pcs"]
+  }
+  transition "accept_qc" {
+    from: ["QC_Hold"]
+    to: "Completed"
+    label: "QC Accept & Stock FG"
+    allowed_roles: ["admin", "owner"]
     requires: ["good_output_pcs"]
   }
 }
@@ -317,13 +355,14 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     by_value: "this.qty_kg"
   }
   trigger "log_machine_runtime" {
-    on: "record_created"
+    on: "state_changed"
+    when: "this.status == 'Completed'"
     target_branch: "maintenance_branch"
     target_store: "machines"
     match_key: "machine_code == this.machine_code"
     action: "increment"
     target_field: "total_run_hours"
-    by_value: "2.5"
+    by_value: "this.run_hours"
   }
   trigger "lock_machine_busy" {
     on: "record_created"
@@ -632,7 +671,7 @@ export const RAW_MATERIALS_OMD = `@meta {
     tier: "dynamic"
     min: 0
     required: true
-    alert_if: "< 150"
+    alert_if: "available_stock_kg <= reorder_level_kg"
     show_in_form: true
     show_in_table: true
   }
@@ -672,7 +711,7 @@ export const RAW_MATERIALS_OMD = `@meta {
 @automation {
   rule "auto_low_stock" {
     on: "before_save"
-    when: "this.available_stock_kg > 0 && this.available_stock_kg <= 150"
+    when: "this.available_stock_kg > 0 && this.available_stock_kg <= this.reorder_level_kg"
     set_field: "stock_status"
     to_value: "Low_Stock"
   }
@@ -684,7 +723,7 @@ export const RAW_MATERIALS_OMD = `@meta {
   }
   rule "auto_in_stock" {
     on: "before_save"
-    when: "this.available_stock_kg > 150"
+    when: "this.available_stock_kg > this.reorder_level_kg"
     set_field: "stock_status"
     to_value: "In_Stock"
   }
@@ -712,7 +751,7 @@ export const PURCHASE_ORDERS_OMD = `@meta {
   code: "PO"
   icon: "Truck"
   category: "Procurement"
-  schema_version: 1
+  schema_version: 2
   description: "Raw material PO tracking with delivery delay alerts, payment timestamps & auto-restock"
 }
 
@@ -797,6 +836,15 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     show_in_form: true
     show_in_table: true
   }
+  field "received_qty_kg" {
+    label: "Received Qty (kg)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 0.1
+    show_in_form: false
+    show_in_table: true
+  }
   field "received_at" {
     label: "Received At"
     db_type: "datetime"
@@ -849,10 +897,24 @@ export const PURCHASE_ORDERS_OMD = `@meta {
   }
 }
 
+@constraints {
+  rule "over_receipt_tolerance" {
+    on: ["receive_po"]
+    when: "this.received_qty_kg > this.ordered_qty_kg * 1.1"
+    error_message: "Received more than 10% over the PO quantity. Amend the PO before booking the excess."
+  }
+}
+
 @workflow {
   state_field: "po_status"
   initial: "Ordered"
   lock_editing_in: ["Received"]
+  transition "mark_in_transit" {
+    from: ["Ordered", "Delayed"]
+    to: "In_Transit"
+    label: "Mark In Transit"
+    allowed_roles: ["admin", "owner", "floor_supervisor"]
+  }
   transition "mark_delayed" {
     from: ["Ordered", "In_Transit"]
     to: "Delayed"
@@ -864,6 +926,7 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     to: "Received"
     label: "Receive & Restock"
     allowed_roles: ["admin", "owner", "floor_supervisor"]
+    requires: ["received_qty_kg"]
   }
 }
 
@@ -876,7 +939,7 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     match_key: "sku_code == this.material_sku"
     action: "increment"
     target_field: "available_stock_kg"
-    by_value: "this.ordered_qty_kg"
+    by_value: "this.received_qty_kg"
   }
 }
 
@@ -903,7 +966,7 @@ export const FINISHED_GOODS_OMD = `@meta {
   code: "FG"
   icon: "PackageCheck"
   category: "Inventory"
-  schema_version: 1
+  schema_version: 2
   description: "Finished fastener inventory credited by batch completion and debited by sales dispatches"
 }
 
@@ -958,6 +1021,15 @@ export const FINISHED_GOODS_OMD = `@meta {
     show_in_form: true
     show_in_table: true
   }
+  field "unit_weight_kg" {
+    label: "Std Material / pc (kg)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    placeholder: "e.g., 0.020 for an M8x30 bolt"
+    show_in_form: true
+    show_in_table: true
+  }
   field "available_pcs" {
     label: "Ready Stock (pcs)"
     db_type: "integer"
@@ -970,7 +1042,7 @@ export const FINISHED_GOODS_OMD = `@meta {
     show_in_table: true
   }
   field "fg_valuation_inr" {
-    label: "Stock Value (₹)"
+    label: "Stock Value @ Sale Price (₹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
@@ -1150,6 +1222,7 @@ export const OUTLET_SALES_OMD = `@meta {
 
 @constraints {
   rule "prevent_fg_overdraw" {
+    on: ["create", "dispatch_order"]
     when: "this.qty_pcs > lookup.fg_sku.available_pcs"
     error_message: "Insufficient finished goods stock for this order."
   }
@@ -1166,7 +1239,7 @@ export const OUTLET_SALES_OMD = `@meta {
     allowed_roles: ["admin", "owner", "outlet_manager"]
   }
   transition "finalize_invoice" {
-    from: ["Draft", "Dispatched"]
+    from: ["Dispatched"]
     to: "Invoiced"
     label: "Lock Invoice (CA)"
     allowed_roles: ["admin", "owner"]
@@ -1711,7 +1784,7 @@ export const CL_BATCH_LOG_OMD = `@meta {
   code: "BL"
   icon: "Factory"
   category: "Production"
-  schema_version: 1
+  schema_version: 2
   description: "Production batches for Mothkur Handloom & Pembarthy Metalware with strict cluster isolation"
 }
 
@@ -1800,6 +1873,14 @@ export const CL_BATCH_LOG_OMD = `@meta {
     show_in_form: true
     show_in_table: true
   }
+  field "unit_weight_kg" {
+    label: "Std Material / pc (kg)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    show_in_form: false
+    show_in_table: true
+  }
   field "good_output_pcs" {
     label: "Good Pieces Made"
     db_type: "integer"
@@ -1815,8 +1896,8 @@ export const CL_BATCH_LOG_OMD = `@meta {
     db_type: "computed_float"
     ui_input: "live_formula_pill"
     tier: "dynamic"
-    formula: "((qty_issued_kg * 5 - good_output_pcs) / (qty_issued_kg * 5)) * 100"
-    compute_when: "good_output_pcs > 0"
+    formula: "((qty_issued_kg - good_output_pcs * unit_weight_kg) / qty_issued_kg) * 100"
+    compute_when: "good_output_pcs > 0 && unit_weight_kg > 0"
     precision: 2
     alert_if: "> 10.0"
     show_in_form: true
@@ -1886,15 +1967,30 @@ export const CL_BATCH_LOG_OMD = `@meta {
     key_field: "fg_sku"
     display_field: "item_name"
     subtext_field: "available_pcs"
+    auto_fill {
+      unit_weight_kg: "unit_weight_kg"
+    }
   }
 }
 
 @constraints {
   rule "prevent_busy_loom_or_machine" {
+    on: ["create"]
     when: "lookup.machine_code.status != 'Operational'"
     error_message: "This Loom / Machine is currently Busy or under Maintenance."
   }
+  rule "fg_required_to_complete" {
+    on: ["complete_cluster_batch"]
+    when: "!this.fg_sku"
+    error_message: "Pick the product this batch makes before completing it."
+  }
+  rule "output_within_material" {
+    on: ["complete_cluster_batch"]
+    when: "this.scrap_pct < 0"
+    error_message: "More pieces than the material issued can make at the standard material per piece. Recount, or fix the product standard."
+  }
   rule "prevent_material_overdraw" {
+    on: ["create"]
     for_each: "materials"
     when: "this.qty_kg > lookup.material_sku.available_stock_kg"
     error_message: "Not enough thread/dye/metal stock in cluster inventory."
@@ -2218,8 +2314,18 @@ export const CL_RAW_MATERIALS_OMD = `@meta {
     ui_input: "number_box"
     tier: "dynamic"
     min: 0
-    alert_if: "< 40"
+    alert_if: "available_stock_kg <= reorder_level_kg"
     required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "reorder_level_kg" {
+    label: "Reorder Level (kg)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    min: 1
+    default: 40
     show_in_form: true
     show_in_table: true
   }
@@ -2238,13 +2344,19 @@ export const CL_RAW_MATERIALS_OMD = `@meta {
 @automation {
   rule "cl_low_stock" {
     on: "before_save"
-    when: "this.available_stock_kg > 0 && this.available_stock_kg <= 40"
+    when: "this.available_stock_kg > 0 && this.available_stock_kg <= this.reorder_level_kg"
     set_field: "stock_status"
     to_value: "Low_Stock"
   }
+  rule "cl_out_of_stock" {
+    on: "before_save"
+    when: "this.available_stock_kg <= 0"
+    set_field: "stock_status"
+    to_value: "Out_of_Stock"
+  }
   rule "cl_in_stock" {
     on: "before_save"
-    when: "this.available_stock_kg > 40"
+    when: "this.available_stock_kg > this.reorder_level_kg"
     set_field: "stock_status"
     to_value: "In_Stock"
   }
@@ -2366,6 +2478,15 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
     show_in_form: true
     show_in_table: true
   }
+  field "received_qty_kg" {
+    label: "Received Qty (kg)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 0.1
+    show_in_form: false
+    show_in_table: true
+  }
   field "po_status" {
     label: "PO Status"
     db_type: "enum"
@@ -2410,15 +2531,30 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
   }
 }
 
+@constraints {
+  rule "over_receipt_tolerance" {
+    on: ["receive_cl_po"]
+    when: "this.received_qty_kg > this.ordered_qty_kg * 1.1"
+    error_message: "Received more than 10% over the PO quantity. Amend the PO before booking the excess."
+  }
+}
+
 @workflow {
   state_field: "po_status"
   initial: "Ordered"
   lock_editing_in: ["Received"]
+  transition "mark_cl_delayed" {
+    from: ["Ordered"]
+    to: "Delayed"
+    label: "Flag Delay"
+    allowed_roles: ["admin", "cluster_lead"]
+  }
   transition "receive_cl_po" {
     from: ["Ordered", "Delayed"]
     to: "Received"
     label: "Receive & Add Stock"
     allowed_roles: ["admin", "cluster_lead"]
+    requires: ["received_qty_kg"]
   }
 }
 
@@ -2431,7 +2567,7 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
     match_key: "sku_code == this.material_sku"
     action: "increment"
     target_field: "available_stock_kg"
-    by_value: "this.ordered_qty_kg"
+    by_value: "this.received_qty_kg"
   }
 }
 
@@ -2513,6 +2649,15 @@ export const CL_FINISHED_GOODS_OMD = `@meta {
     ui_input: "currency_box"
     tier: "static"
     default: 1800
+    show_in_form: true
+    show_in_table: true
+  }
+  field "unit_weight_kg" {
+    label: "Std Material / pc (kg)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    placeholder: "e.g., 0.55 for a cotton saree"
     show_in_form: true
     show_in_table: true
   }
@@ -2689,6 +2834,7 @@ export const CL_SALES_ORDERS_OMD = `@meta {
 
 @constraints {
   rule "prevent_cl_fg_overdraw" {
+    on: ["create", "dispatch_cl_order"]
     when: "this.qty_pcs > lookup.fg_sku.available_pcs"
     error_message: "Not enough finished goods stock in cluster outlet."
   }
@@ -2705,7 +2851,7 @@ export const CL_SALES_ORDERS_OMD = `@meta {
     allowed_roles: ["admin", "cluster_lead"]
   }
   transition "invoice_cl_order" {
-    from: ["Draft", "Dispatched"]
+    from: ["Dispatched"]
     to: "Invoiced"
     label: "Finalize Audit"
     allowed_roles: ["admin"]
@@ -3135,6 +3281,7 @@ const SEED_POS: RecordData[] = [
 const SEED_FG: RecordData[] = [
   {
     fg_sku: 'FG-001',
+    unit_weight_kg: 0.02,
     item_name: 'M8x30 SS-304 Hex Flange Bolt',
     warehouse_bin: 'RACK-A1',
     unit_selling_price_inr: 6.5,
@@ -3142,6 +3289,7 @@ const SEED_FG: RecordData[] = [
   },
   {
     fg_sku: 'FG-002',
+    unit_weight_kg: 0.025,
     item_name: 'M10x40 EN-8 High-Tensile Stud',
     warehouse_bin: 'RACK-B3',
     unit_selling_price_inr: 8.0,
@@ -3149,6 +3297,7 @@ const SEED_FG: RecordData[] = [
   },
   {
     fg_sku: 'FG-003',
+    unit_weight_kg: 0.016,
     item_name: 'M12 Brass C360 Spacer Nut',
     warehouse_bin: 'RACK-C2',
     unit_selling_price_inr: 11.5,
@@ -3165,7 +3314,8 @@ const SEED_BATCH_LOGS: RecordData[] = [
     material_sku: 'RM-001',
     fg_sku: 'FG-001',
     qty_issued_kg: 50,
-    good_output_pcs: 4880,
+    unit_weight_kg: 0.02,
+    good_output_pcs: 2440,
     unit_cost_inr: 285,
     started_at: isoAgo(520),
     completed_at: isoAgo(390),
@@ -3181,7 +3331,8 @@ const SEED_BATCH_LOGS: RecordData[] = [
     material_sku: 'RM-002',
     fg_sku: 'FG-002',
     qty_issued_kg: 60,
-    good_output_pcs: 5820,
+    unit_weight_kg: 0.025,
+    good_output_pcs: 2330,
     unit_cost_inr: 118,
     started_at: isoAgo(350),
     completed_at: isoAgo(210),
@@ -3197,7 +3348,8 @@ const SEED_BATCH_LOGS: RecordData[] = [
     material_sku: 'RM-003',
     fg_sku: 'FG-003',
     qty_issued_kg: 30,
-    good_output_pcs: 2790,
+    unit_weight_kg: 0.016,
+    good_output_pcs: 1720,
     unit_cost_inr: 640,
     started_at: isoAgo(160),
     completed_at: '',
@@ -3215,7 +3367,7 @@ const SEED_BATCH_LOGS: RecordData[] = [
     material_sku: 'RM-004',
     fg_sku: 'FG-002',
     qty_issued_kg: 45,
-    good_output_pcs: 4390,
+    unit_weight_kg: 0.025,
     unit_cost_inr: 165,
     started_at: isoAgo(95),
     completed_at: '',
@@ -3335,8 +3487,8 @@ const SEED_VENDOR_WORKS: RecordData[] = [
     to_place: 'Shree Balaji Zinc Coaters',
     process_step: 'Zinc_Coating',
     assigned_to: 'Ramesh Nair',
-    qty_sent_pcs: 4880,
-    qty_returned_pcs: 4865,
+    qty_sent_pcs: 2440,
+    qty_returned_pcs: 2425,
     dispatched_at: isoAgo(1800),
     due_at: isoAgo(360),
     completed_at: isoAgo(570),
@@ -3377,7 +3529,7 @@ const SEED_VENDOR_WORKS: RecordData[] = [
     to_place: 'Sahyadri Heat Treaters',
     process_step: 'Heat_Treatment',
     assigned_to: 'Ramesh Nair',
-    qty_sent_pcs: 5820,
+    qty_sent_pcs: 2330,
     qty_returned_pcs: 0,
     dispatched_at: isoAgo(1920),
     due_at: isoAgo(840),
@@ -3393,20 +3545,20 @@ const SEED_VENDOR_WORKS: RecordData[] = [
     outlet_id: 'OUTLET-A',
     batch_ref: 'BTH-2026-0003',
     hop_seq: 1,
-    from_place: 'Bay A Forming (CH-01)',
-    vendor_code: 'VND-001',
-    to_place: 'Shree Balaji Zinc Coaters',
-    process_step: 'Zinc_Coating',
+    from_place: 'QC Hold Cage (CH-01 lot)',
+    vendor_code: 'VND-002',
+    to_place: 'Deccan Metallurgical Testing Lab',
+    process_step: 'Lab_Testing',
     assigned_to: 'Aarav Mehta',
-    qty_sent_pcs: 3600,
+    qty_sent_pcs: 40,
     qty_returned_pcs: 0,
     dispatched_at: isoAgo(210),
     due_at: isoAhead(1230),
     completed_at: '',
     actual_hours: 0,
     last_channel: 'WhatsApp',
-    last_update_note: 'Suresh sent WhatsApp photo of crate unload at gate 2.',
-    vendor_cost_inr: 4900,
+    last_update_note: 'Lab confirmed the 40-pc sample from the held brass lot is logged for thread gauge and hardness.',
+    vendor_cost_inr: 1800,
     status: 'Vendor_Received',
   },
 ];
@@ -3492,6 +3644,7 @@ const SEED_CL_MACHINES: RecordData[] = [
 const SEED_CL_RAW_MATERIALS: RecordData[] = [
   {
     sku_code: 'CRM-001',
+    reorder_level_kg: 40,
     cluster_id: 'MOTHKUR_HANDLOOM',
     material_name: 'Mercerized 80s Cotton Warp Thread',
     supplier_name: 'Pochampally Yarn Co-op',
@@ -3501,6 +3654,7 @@ const SEED_CL_RAW_MATERIALS: RecordData[] = [
   },
   {
     sku_code: 'CRM-002',
+    reorder_level_kg: 30,
     cluster_id: 'MOTHKUR_HANDLOOM',
     material_name: 'Natural Indigo & Crimson Vat Dye',
     supplier_name: 'Nalgonda Eco Dyes',
@@ -3510,6 +3664,7 @@ const SEED_CL_RAW_MATERIALS: RecordData[] = [
   },
   {
     sku_code: 'CRM-003',
+    reorder_level_kg: 60,
     cluster_id: 'PEMBARTHY_METALWARE',
     material_name: '20-Gauge Sheet Brass Roll',
     supplier_name: 'Secunderabad Non-Ferrous Metals',
@@ -3519,6 +3674,7 @@ const SEED_CL_RAW_MATERIALS: RecordData[] = [
   },
   {
     sku_code: 'CRM-004',
+    reorder_level_kg: 50,
     cluster_id: 'PEMBARTHY_METALWARE',
     material_name: 'Bell-Metal Bronze Casting Ingot',
     supplier_name: 'Warangal Alloy Traders',
@@ -3558,6 +3714,7 @@ const SEED_CL_POS: RecordData[] = [
 const SEED_CL_FG: RecordData[] = [
   {
     fg_sku: 'CFG-001',
+    unit_weight_kg: 0.55,
     cluster_id: 'MOTHKUR_HANDLOOM',
     item_name: 'Mothkur Ikat Cotton Saree (Crimson)',
     unit_selling_price_inr: 2200,
@@ -3565,6 +3722,7 @@ const SEED_CL_FG: RecordData[] = [
   },
   {
     fg_sku: 'CFG-002',
+    unit_weight_kg: 0.22,
     cluster_id: 'MOTHKUR_HANDLOOM',
     item_name: 'Handloom Dupatta & Stole Bundle',
     unit_selling_price_inr: 950,
@@ -3572,6 +3730,7 @@ const SEED_CL_FG: RecordData[] = [
   },
   {
     fg_sku: 'CFG-003',
+    unit_weight_kg: 2.4,
     cluster_id: 'PEMBARTHY_METALWARE',
     item_name: 'Pembarthy Engraved Brass Urli Bowl (14")',
     unit_selling_price_inr: 3400,
@@ -3579,6 +3738,7 @@ const SEED_CL_FG: RecordData[] = [
   },
   {
     fg_sku: 'CFG-004',
+    unit_weight_kg: 0.85,
     cluster_id: 'PEMBARTHY_METALWARE',
     item_name: 'Hand-Beaten Temple Deepam Lamp',
     unit_selling_price_inr: 1650,
@@ -3595,7 +3755,7 @@ const SEED_CL_BATCHES: RecordData[] = [
     fg_sku: 'CFG-001',
     artisan_name: 'Satyamma Weaver (20+ team)',
     qty_issued_kg: 8,
-    good_output_pcs: 38,
+    unit_weight_kg: 0.55,
     started_at: isoAgo(110),
     status: 'Running',
   },
@@ -3607,7 +3767,7 @@ const SEED_CL_BATCHES: RecordData[] = [
     fg_sku: 'CFG-003',
     artisan_name: 'Malleshwari & Ramulu Artisans',
     qty_issued_kg: 12,
-    good_output_pcs: 52,
+    unit_weight_kg: 2.4,
     started_at: isoAgo(65),
     status: 'Running',
   },
@@ -3752,7 +3912,7 @@ const SEED_ASSET_LOGS: AssetHistoryEvent[] = [
     assetName: 'National 5-Die Cold Header CH-01',
     location: 'Bay_A_Forming',
     eventType: 'BATCH_COMPLETED',
-    detail: 'Completed BTH-2026-0001 (4,880 pcs SS-304 Hex Bolts)',
+    detail: 'Completed BTH-2026-0001 (2,440 pcs SS-304 Hex Bolts)',
     occurredAt: isoAgo(390),
     durationMinutes: 130,
     actor: 'Ramesh Nair',
@@ -3814,11 +3974,11 @@ const SEED_GOVERNANCE: GovernanceRequest[] = [
       {
         field: 'good_output_pcs',
         label: 'Good Output (pcs)',
-        old_value: 5820,
-        new_value: 5855,
+        old_value: 2330,
+        new_value: 2365,
       },
     ],
-    proposedPatch: { good_output_pcs: 5855 },
+    proposedPatch: { good_output_pcs: 2365 },
   },
 ];
 
@@ -3861,13 +4021,13 @@ const SEED_COMMENTS: OperationalComment[] = [
     companyId: 'apex_precision',
     recordId: 'VW-2026-0004',
     batchId: 'BTH-2026-0003',
-    vendorCode: 'VND-001',
+    vendorCode: 'VND-002',
     moduleId: 'vendor_works',
     channel: 'WhatsApp',
     author: 'Aarav Mehta',
     authorRole: 'admin',
-    phaseLabel: 'Bay A Forming → Shree Balaji Zinc Coaters',
-    message: 'WhatsApp from Suresh: "Received 3600 M10 bolts cleanly, loading in afternoon zinc tank."',
+    phaseLabel: 'QC Hold Cage → Deccan Metallurgical Testing Lab',
+    message: 'WhatsApp from the lab: "40 brass spacer nuts received. Thread gauge and hardness report by tomorrow noon."',
     severity: 'resolved',
     createdAt: isoAgo(70),
   },
@@ -3927,7 +4087,7 @@ const DEFAULT_APEX_WORKFLOW_PHASES: WorkflowPhaseTemplate[] = [
   },
 ];
 
-const SEED_VERSION = 6;
+const SEED_VERSION = 7;
 
 let activeSeedPromise: Promise<OmdModuleRecord[]> | null = null;
 

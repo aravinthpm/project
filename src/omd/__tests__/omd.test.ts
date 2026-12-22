@@ -163,10 +163,10 @@ describe('.omd v4 Quick Capture, Multi-Line Notebook & Excel-to-.omd Generator',
 
 describe('.omd evaluator, sub_schema, constraints, masking, SLA & Tally XML', () => {
   it('computes live scrap_pct formula and triggers alert_if > 5.0', () => {
-    const formula = '((qty_issued_kg * 100 - good_output_pcs) / (qty_issued_kg * 100)) * 100';
+    const formula = '((qty_issued_kg - good_output_pcs * unit_weight_kg) / qty_issued_kg) * 100';
     const lowScrap = evaluateNumericFormula(
       formula,
-      { qty_issued_kg: 50, good_output_pcs: 4880 },
+      { qty_issued_kg: 50, good_output_pcs: 2440, unit_weight_kg: 0.02 },
       2,
     );
     expect(lowScrap).toBe(2.4);
@@ -174,7 +174,7 @@ describe('.omd evaluator, sub_schema, constraints, masking, SLA & Tally XML', ()
 
     const highScrap = evaluateNumericFormula(
       formula,
-      { qty_issued_kg: 40, good_output_pcs: 3680 },
+      { qty_issued_kg: 40, good_output_pcs: 1840, unit_weight_kg: 0.02 },
       2,
     );
     expect(highScrap).toBe(8);

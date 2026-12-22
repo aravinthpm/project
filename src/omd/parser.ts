@@ -700,6 +700,7 @@ class OmdParser {
         when,
         error_message,
         for_each: this.asString(props.for_each?.value),
+        on: this.asStringArray(props.on?.value) ?? (typeof props.on?.value === 'string' ? [props.on.value] : undefined),
       });
     }
 
