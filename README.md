@@ -1,5 +1,7 @@
 # Operational Markdown (`.omd`) Platform
 
+Built by [Gagan Labs](https://gaganlabs.co.in).
+
 A browser-based modular operational data platform ("Notion meets SAP") where teams define operational screens, isolated local databases, cross-branch correlations, validation constraints, approval governance, and workflows using declarative `.omd` files — backed locally by isolated child-branch IndexedDB databases via Dexie.js.
 
 ## Key Capabilities

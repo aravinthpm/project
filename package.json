@@ -1,6 +1,7 @@
 {
   "name": "omd-operational-platform",
   "private": true,
+  "author": "Gagan Labs Pvt Ltd (https://gaganlabs.co.in)",
   "version": "0.1.0",
   "type": "module",
   "scripts": {
