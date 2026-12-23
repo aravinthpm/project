@@ -193,6 +193,7 @@ export class ConstraintError extends Error {
 export class BranchDatabaseManager {
   private catalogDb = new SystemCatalogDb();
   private branchInstances = new Map<string, Dexie>();
+  private branchOpening = new Map<string, Promise<unknown>>();
   private telemetry: TelemetryEvent[] = [];
   private telemetrySeq = 0;
   private telemetryListeners = new Set<() => void>();
@@ -380,33 +381,19 @@ export class BranchDatabaseManager {
     const nowIso = new Date().toISOString();
     const sf = config.workflow?.state_field ?? 'status';
     const fromStatus = String(workRecord[sf] ?? '');
-    const updated: RecordData = {
-      ...workRecord,
-      status: nextStatus,
+    // What this stage move writes; everything else stays as stored.
+    const stage: RecordData = {
       last_channel: channel === 'Floor_Note' || channel === 'Manager_Reply' ? 'In_Person' : channel,
-      last_update_note: note.trim() || String(workRecord.last_update_note ?? ''),
-      last_checkin_at: nowIso,
-      updated_at: nowIso,
     };
-
-    if (nextStatus === 'Dispatched' && !updated.dispatched_at) {
-      updated.dispatched_at = nowIso;
-    }
-    if (nextStatus === 'Vendor_Received' && !updated.received_by_vendor_at) {
-      updated.received_by_vendor_at = nowIso;
-    }
-    if (returnedQtyPcs !== undefined && Number.isFinite(returnedQtyPcs)) {
-      updated.qty_returned_pcs = returnedQtyPcs;
-    }
-    if (nextDueAt) {
-      updated.due_at = nextDueAt;
-    }
+    if (note.trim()) stage.last_update_note = note.trim();
+    if (nextStatus === 'Dispatched' && !workRecord.dispatched_at) stage.dispatched_at = nowIso;
+    if (returnedQtyPcs !== undefined && Number.isFinite(returnedQtyPcs)) stage.qty_returned_pcs = returnedQtyPcs;
+    if (nextDueAt) stage.due_at = nextDueAt;
     if (nextStatus === 'Returned' || nextStatus === 'Completed_By_Vendor') {
-      updated.completed_at = nowIso;
-      const startMs = updated.dispatched_at ? Date.parse(String(updated.dispatched_at)) : NaN;
+      stage.completed_at = nowIso;
+      const startMs = workRecord.dispatched_at ? Date.parse(String(workRecord.dispatched_at)) : NaN;
       if (Number.isFinite(startMs)) {
-        updated.actual_hours =
-          Math.round(((Date.now() - startMs) / 3600_000) * 10) / 10;
+        stage.actual_hours = Math.round(((Date.now() - startMs) / 3600_000) * 10) / 10;
       }
     }
 
@@ -419,33 +406,34 @@ export class BranchDatabaseManager {
       if (!tr) {
         throw new ConstraintError('vendor_stage', `A leg can't move from ${fromStatus} to ${nextStatus}.`);
       }
-      res = await this.executeWorkflowTransition(
-        config,
-        { ...updated, [sf]: fromStatus },
-        tr,
-        allModules,
-        user,
-        returnedQtyPcs !== undefined ? { qty_returned_pcs: returnedQtyPcs } : {},
-      );
+      res = await this.executeWorkflowTransition(config, workRecord, tr, allModules, user, stage);
     } else {
-      res = await this.updateRecordWithAutomation(config, updated, user, undefined, undefined, allModules);
+      res = await this.updateRecordWithAutomation(
+        config,
+        { ...workRecord, ...stage, [sf]: nextStatus, updated_at: nowIso },
+        user,
+        undefined,
+        undefined,
+        allModules,
+      );
     }
-    const tenant = this.recordTenant(config, res.savedRecord);
+    const saved = res.savedRecord;
+    const tenant = this.recordTenant(config, saved);
     await this.addComment({
       companyId: user.companyId,
       tenantId: tenant?.value,
-      recordId: String(updated[config.database.primary_key] ?? ''),
-      batchId: updated.batch_ref ? String(updated.batch_ref) : undefined,
-      vendorCode: updated.vendor_code ? String(updated.vendor_code) : undefined,
+      recordId: String(saved[config.database.primary_key] ?? ''),
+      batchId: saved.batch_ref ? String(saved.batch_ref) : undefined,
+      vendorCode: saved.vendor_code ? String(saved.vendor_code) : undefined,
       moduleId: 'vendor_works',
       channel,
       author: user.name,
       authorRole: user.role,
-      phaseLabel: `${String(updated.from_place ?? '')} → ${String(updated.to_place ?? '')} (${nextStatus})`,
+      phaseLabel: `${String(saved.from_place ?? '')} → ${String(saved.to_place ?? '')} (${nextStatus})`,
       message: note.trim() || `Moved status to ${nextStatus}`,
       severity: nextStatus === 'Delayed_Issue' ? 'warning' : nextStatus === 'Returned' ? 'resolved' : 'info',
     });
-    return res.savedRecord;
+    return saved;
   }
 
   async getDashboardLayout(companyId: CompanyId): Promise<DashboardLayoutConfig> {
@@ -632,7 +620,21 @@ export class BranchDatabaseManager {
     return this.openBranchDb(branch, store, primaryKey, secondaryKeys);
   }
 
+  /** One open at a time per branch: screens loading together would each open (and leak) a connection. */
   async openBranchDb(
+    branch: string,
+    store: string,
+    primaryKey: string,
+    secondaryKeys?: string[],
+  ): Promise<Dexie> {
+    const next = (this.branchOpening.get(branch) ?? Promise.resolve()).then(() =>
+      this.openBranchDbNow(branch, store, primaryKey, secondaryKeys),
+    );
+    this.branchOpening.set(branch, next.catch(() => undefined));
+    return next;
+  }
+
+  private async openBranchDbNow(
     branch: string,
     store: string,
     primaryKey: string,
@@ -1498,17 +1500,9 @@ export class BranchDatabaseManager {
     const stored = (await storedDb.table(config.database.store).get(String(record[pkName] ?? ''))) as
       | RecordData
       | undefined;
-    if (stored) {
-      // The stored status decides, so a second click on Dispatch finds the order already dispatched.
-      record = {
-        ...record,
-        _posted_triggers: stored._posted_triggers,
-        [config.workflow.state_field]: stored[config.workflow.state_field],
-      };
-      for (const f of config.schema) if (f.readonly) record[f.name] = stored[f.name];
-      for (const t of config.sub_schemas) if (isSystemTable(t)) record[t.name] = stored[t.name];
-      record = computeRecordFields(config.schema, record, config.sub_schemas); // totals follow them
-    }
+    // A step works on the record as stored, never a screen's copy: an older screen can't put back
+    // old values, and a second click on Dispatch finds the order already dispatched.
+    if (stored) record = computeRecordFields(config.schema, { ...stored }, config.sub_schemas);
     this.assertTenantWriteAllowed(config, record, user, 'transition');
 
     const stateField = config.workflow.state_field;
@@ -1527,8 +1521,14 @@ export class BranchDatabaseManager {
     }
 
     const nowIso = new Date().toISOString();
+    // Typed values the step sets besides its `requires` (a vendor stage's note, channel, due time).
+    const extras = Object.entries(values).filter(([name]) => {
+      const f = config.schema.find((x) => x.name === name);
+      return f && !f.readonly && !isComputedDbType(f.db_type) && !transition.requires?.includes(name);
+    });
     let updated: RecordData = {
       ...record,
+      ...Object.fromEntries(extras),
       [stateField]: transition.to,
       updated_at: nowIso,
     };
@@ -2471,12 +2471,12 @@ export class BranchDatabaseManager {
 }
 
 /**
- * Writes run one at a time. A double-click on Dispatch queues the second click behind the first,
- * which then reads the stored status, finds the order already dispatched and is refused instead of
- * posting the stock twice. The manager's own nested calls (recordPayment → update) run inside the
- * job that holds the turn, so they never wait on themselves.
- * shortcut: one tab only; two tabs saving in the same instant can still interleave. Move to
- * navigator.locks if several people share one browser profile.
+ * Writes run one at a time, across every tab of this browser. A double-click on Dispatch queues the
+ * second click behind the first, which then reads the stored status, finds the order already
+ * dispatched and is refused instead of posting the stock twice. The manager's own nested calls
+ * (recordPayment → update) run inside the job that holds the turn, so they never wait on themselves.
+ * shortcut: browsers hide navigator.locks on plain http (other than localhost), and then each tab
+ * queues on its own; serve the app over https where several tabs or people share one browser.
  */
 const QUEUED_WRITES = new Set<PropertyKey>([
   'createRecordWithAutomation',
@@ -2497,7 +2497,9 @@ function oneWriteAtATime(manager: BranchDatabaseManager): BranchDatabaseManager 
       const value = Reflect.get(target, prop, receiver);
       if (!QUEUED_WRITES.has(prop) || typeof value !== 'function') return value;
       return (...args: unknown[]) => {
-        const run = tail.then(() => value.apply(target, args));
+        const job = () => value.apply(target, args);
+        if (globalThis.navigator?.locks) return navigator.locks.request('omd-writes', job);
+        const run = tail.then(job);
         tail = run.catch(() => undefined);
         return run;
       };

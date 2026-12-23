@@ -411,11 +411,43 @@ New language: `readonly`, `posted_only`, `pattern`, `editable_when_locked`, `not
   - notebook 2/2
   - the Control Tower for all 7 users, with 0 console errors
 
+## Second round: the open items, fixed
+
+1. **Expenses in Tally.** They now export as Journal vouchers: the expense head (for example "Electricity Bill A/c") is debited and "Expenses Payable" credited, with the amount and no stock line.
+2. **Credit-note GST.** A return now splits its GST the way the sale did: CGST + SGST, or IGST, using the invoice's supply type. The credit note reverses the output tax on its own lines.
+3. **Steps from an older screen.** A workflow step now starts from the saved record, not the screen's copy, so it can't put back an old name or note. The vendor stage helper passes its note and channel as values of the step.
+4. **Two tabs.** Saves now queue across all of the browser's tabs using Web Locks. Where those are missing (plain http off localhost), each tab still queues on its own.
+5. **Reset warnings.** These came from a real leak: screens loading together each opened their own connection to the same branch database, and only the last one was tracked. Each branch now opens one at a time. The warnings are gone, both after a reload and after a reset.
+
+Found and fixed while doing these:
+
+- **Junk Tally vouchers.** Tally was offered for every module, so masters and production logs became empty or junk "Stock Journal" vouchers. Only sales, purchase, return and expense registers offer it now.
+- **Wrong Tally company and ledger names.** Exports always named the Apex company, even for the clusters. They now carry the company name from Workspace Settings → Branding. "Fasteners Sales" and "Raw Material Purchases" became the generic "Sales A/c" and "Purchases A/c".
+- **Phone layout.** On a phone the sidebar took about three-quarters of the screen. Below tablet width it is now a drawer opened from the header's menu button. Every main screen fits at 390 px with no sideways scrolling.
+
+Verification for this round:
+
+- **Unit tests:** 95 → **100**. The new tests cover:
+  - every exported voucher balancing, for both companies
+  - the expense journal
+  - credit-note GST
+  - the module kinds that export
+  - a step from an older screen
+  - the vendor stage note
+  - one database connection when screens load together
+  - the double-click, with and without Web Locks
+
+  Undoing each engine change fails its test.
+- **Browser, this round: 7/7.**
+  - no warnings on reset after a reload
+  - two tabs pressing Dispatch together dispatch once
+  - no Tally button on Raw Materials, and the hub says why
+  - expense journals
+  - the Apex and cluster company names
+- **Browser, all earlier suites:** still pass. The audit suite now logs 0 warnings, where it logged 11 before.
+- **Phone, 390 px:** login, Command Center, Control Tower, Sales, Returns, Stock Counts and Logs all fit, and the drawer closes after each pick.
+
 ## Still open
 
-1. **Expenses in Tally XML are empty vouchers.** They have no amount and the wrong voucher type. Each expense head needs a ledger (Payment or Journal voucher) before this is useful.
-2. **A return's credit note posts its whole amount to Sales Returns.** It doesn't reverse output GST on separate lines.
-3. **A workflow step saves the screen's copy of typed fields.** Status, stock, payments and system fields are safe. But a step run from an older screen can put back an old name or note.
-4. **Two tabs saving in the same instant can still interleave.** The write queue covers one tab. Move it to `navigator.locks` if several people share one browser profile.
-5. **Reset Demo Data logs warnings.** After a page reload on a module screen, it logs Dexie "Another connection wants to delete database" warnings. `main` does the same. The reset still completes.
-6. **Not checked against real tools:** a real Tally import, GST rates and e-invoicing, and mobile layouts.
+- **Never tried against real Tally.** A real Tally import hasn't been tried. In particular, the sign of the stock line and stock items missing from Tally's masters can only be checked against a real company file.
+- **Stock in Tally.** Production isn't sent to Tally as a stock journal. It would need consumption and output lines checked in Tally first.

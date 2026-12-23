@@ -346,6 +346,8 @@ rule "auto_qc_hold" {
 
 `aggregate` must be exactly `SUM(field)`, `AVG(field)` or `COUNT(field)`; anything else shows 0. `COUNT` counts non-empty values.
 
+`tally_xml` makes vouchers only for registers that keep them: a store named like `…purchase…` (Purchase), `…order…` or a `…sales…` branch (Sales), `returns` (Credit Note) and `expenses` (Journal). Masters and production logs don't offer it.
+
 ### `@sub_pages`
 
 Groups a module's records into pages (an event, a campaign) with their own child modules.
@@ -424,7 +426,7 @@ row_scope: "created_by == user.id"
 
 Knowing the order explains most "why didn't my rule fire" questions.
 
-Saves run one at a time (create, edit, transition, payment, delete, approval, import). A second click waits for the first, then sees what the first wrote.
+Saves run one at a time across all of the browser's tabs (create, edit, transition, payment, delete, approval, import). A second click waits for the first, then sees what the first wrote.
 
 **Create**
 
@@ -455,7 +457,7 @@ Saves run one at a time (create, edit, transition, payment, delete, approval, im
 
 **Transition**
 
-1. Take the status and the system-kept fields (`readonly`, system tables, postings) from the stored record and recompute, so a stale screen can't overwrite them and a double-click finds the step already done.
+1. Start from the stored record, not the screen's copy, so an older screen can't put back old values and a double-click finds the step already done. Values the caller passes for fields outside `requires` (a vendor stage's note and channel) are applied on top.
 2. Check that `from` matches, the role is allowed and, with `not_by_creator`, that the user didn't create the record.
 3. Take the `requires` values, then recompute and re-run rules.
 4. Check constraints (the transition's name).
@@ -544,7 +546,7 @@ This is a trimmed copy of the demo's **Customer Returns (RMA)** module (`CUSTOME
 
 The shipped module adds three things:
 
-- **A credit note.** A second trigger on inspection increments the invoice's `credited_inr`, which lowers its balance due.
+- **A credit note.** A second trigger on inspection increments the invoice's `credited_inr`, which lowers its balance due. Its GST is split like the sale's (CGST + SGST or IGST from the invoice's `supply_type`), so Tally reverses the output tax on its own lines.
 - **A cap across RMAs.** A `record_created` trigger counts each RMA into the invoice's `returned_pcs`, and a `create` constraint refuses more than `qty_pcs - returned_pcs`. The RMA is locked from creation (only `reason` stays editable), so the count can't drift; a wrong RMA is deleted, which takes its count back.
 - **The outlet from the invoice.** `outlet_id` is `readonly` and filled by `auto_fill`, so the count and the credit reach the right invoice whoever raises the RMA.
 

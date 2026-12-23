@@ -455,7 +455,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     filter: "status == 'QC_Hold'"
   }
   default_sort: "batch_id desc"
-  exports: ["csv", "json", "tally_xml"]
+  exports: ["csv", "json"]
 }`;
 
 export const MACHINES_OMD = `@meta {
@@ -813,7 +813,7 @@ export const RAW_MATERIALS_OMD = `@meta {
     filter: "stock_status == 'Low_Stock'"
   }
   default_sort: "sku_code asc"
-  exports: ["csv", "json", "tally_xml"]
+  exports: ["csv", "json"]
 }`;
 
 export const PURCHASE_ORDERS_OMD = `@meta {
@@ -3041,7 +3041,7 @@ export const CL_BATCH_LOG_OMD = `@meta {
     filter: "status == 'QC_Hold'"
   }
   default_sort: "batch_id desc"
-  exports: ["csv", "json", "tally_xml"]
+  exports: ["csv", "json"]
 }`;
 
 export const CL_MACHINES_OMD = `@meta {
@@ -5079,13 +5079,76 @@ export const CUSTOMER_RETURNS_OMD = `@meta {
     show_in_form: false
     show_in_table: true
   }
+  field "supply_type" {
+    label: "Supply Type"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "static"
+    options: ["Intra_State", "Inter_State"]
+    readonly: true
+    show_in_form: false
+    show_in_table: false
+  }
+  field "taxable_value_inr" {
+    label: "Taxable Value (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "qty_returned_pcs * unit_price_inr"
+    show_in_form: false
+    show_in_table: false
+  }
+  field "gst_inr" {
+    label: "GST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "taxable_value_inr * gst_rate_pct / 100"
+    show_in_form: false
+    show_in_table: false
+  }
+  field "cgst_inr" {
+    label: "CGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "taxable_value_inr * gst_rate_pct / 200"
+    compute_when: "supply_type == 'Intra_State'"
+    show_in_form: false
+    show_in_table: false
+  }
+  field "sgst_inr" {
+    label: "SGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "gst_inr - cgst_inr"
+    compute_when: "supply_type == 'Intra_State'"
+    show_in_form: false
+    show_in_table: false
+  }
+  field "igst_inr" {
+    label: "IGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "gst_inr"
+    compute_when: "supply_type == 'Inter_State'"
+    show_in_form: false
+    show_in_table: false
+  }
   field "credit_note_inr" {
     label: "Credit Note incl. GST (₹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
     precision: 2
-    formula: "qty_returned_pcs * unit_price_inr * (1 + gst_rate_pct / 100)"
+    formula: "taxable_value_inr + gst_inr"
     show_in_form: true
     show_in_table: true
   }
@@ -5131,6 +5194,7 @@ export const CUSTOMER_RETURNS_OMD = `@meta {
       fg_sku: "fg_sku"
       unit_price_inr: "unit_price_inr"
       gst_rate_pct: "gst_rate_pct"
+      supply_type: "supply_type"
     }
   }
 }
@@ -5638,13 +5702,76 @@ export const CL_CUSTOMER_RETURNS_OMD = `@meta {
     show_in_form: false
     show_in_table: true
   }
+  field "supply_type" {
+    label: "Supply Type"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "static"
+    options: ["Intra_State", "Inter_State"]
+    readonly: true
+    show_in_form: false
+    show_in_table: false
+  }
+  field "taxable_value_inr" {
+    label: "Taxable Value (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "qty_returned_pcs * unit_price_inr"
+    show_in_form: false
+    show_in_table: false
+  }
+  field "gst_inr" {
+    label: "GST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "taxable_value_inr * gst_rate_pct / 100"
+    show_in_form: false
+    show_in_table: false
+  }
+  field "cgst_inr" {
+    label: "CGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "taxable_value_inr * gst_rate_pct / 200"
+    compute_when: "supply_type == 'Intra_State'"
+    show_in_form: false
+    show_in_table: false
+  }
+  field "sgst_inr" {
+    label: "SGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "gst_inr - cgst_inr"
+    compute_when: "supply_type == 'Intra_State'"
+    show_in_form: false
+    show_in_table: false
+  }
+  field "igst_inr" {
+    label: "IGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "gst_inr"
+    compute_when: "supply_type == 'Inter_State'"
+    show_in_form: false
+    show_in_table: false
+  }
   field "credit_note_inr" {
     label: "Credit Note incl. GST (₹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
     precision: 2
-    formula: "qty_returned_pcs * unit_price_inr * (1 + gst_rate_pct / 100)"
+    formula: "taxable_value_inr + gst_inr"
     show_in_form: true
     show_in_table: true
   }
@@ -5690,6 +5817,7 @@ export const CL_CUSTOMER_RETURNS_OMD = `@meta {
       fg_sku: "fg_sku"
       unit_price_inr: "unit_price_inr"
       gst_rate_pct: "gst_rate_pct"
+      supply_type: "supply_type"
     }
   }
 }
@@ -6876,6 +7004,7 @@ const SEED_RETURNS: RecordData[] = [
     fg_sku: 'FG-001',
     unit_price_inr: 6.5,
     gst_rate_pct: 18,
+    supply_type: 'Intra_State',
     qty_returned_pcs: 120,
     reason: 'Plating_Defect',
     status: 'Received',
@@ -6911,6 +7040,7 @@ const SEED_CL_RETURNS: RecordData[] = [
     fg_sku: 'CFG-001',
     unit_price_inr: 2200,
     gst_rate_pct: 5,
+    supply_type: 'Intra_State',
     qty_returned_pcs: 2,
     reason: 'Weave_Defect',
     status: 'Received',

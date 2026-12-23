@@ -26,12 +26,14 @@ import {
   downloadSampleExcelTemplate,
   exportModuleData,
   generateTallyXml,
+  tallyVoucherType,
   triggerDownload,
 } from '../utils/tallyExport';
 
 interface ImportExportHubProps {
   currentUser: DemoUser;
   modules: OmdModuleRecord[];
+  companyName?: string;
   onImportComplete: (moduleId: string) => void;
   onProvisionMigratedModule: (payload: {
     title: string;
@@ -45,6 +47,7 @@ interface ImportExportHubProps {
 export const ImportExportHub: React.FC<ImportExportHubProps> = ({
   currentUser,
   modules,
+  companyName,
   onImportComplete,
   onProvisionMigratedModule,
 }) => {
@@ -342,10 +345,11 @@ export const ImportExportHub: React.FC<ImportExportHubProps> = ({
     }
   };
 
+  const tallyKind = parsedConfig ? tallyVoucherType(parsedConfig) : null;
   const tallyPreview = useMemo(() => {
     if (!parsedConfig || !showXmlPreview) return '';
-    return generateTallyXml(parsedConfig, records.slice(0, 5));
-  }, [parsedConfig, records, showXmlPreview]);
+    return generateTallyXml(parsedConfig, records.slice(0, 5), companyName);
+  }, [parsedConfig, records, showXmlPreview, companyName]);
 
   return (
     <div className="space-y-6">
@@ -759,14 +763,16 @@ export const ImportExportHub: React.FC<ImportExportHubProps> = ({
 
             {parsedConfig && (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <button
-                  type="button"
-                  onClick={() => exportModuleData(parsedConfig, records, 'tally_xml')}
-                  className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-colors"
-                >
-                  <Landmark className="w-4 h-4" />
-                  Tally XML
-                </button>
+                {tallyKind && (
+                  <button
+                    type="button"
+                    onClick={() => exportModuleData(parsedConfig, records, 'tally_xml', companyName)}
+                    className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-colors"
+                  >
+                    <Landmark className="w-4 h-4" />
+                    Tally XML
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => exportModuleData(parsedConfig, records, 'xlsx')}
@@ -794,20 +800,26 @@ export const ImportExportHub: React.FC<ImportExportHubProps> = ({
               </div>
             )}
 
-            <div className="pt-2">
-              <button
-                type="button"
-                onClick={() => setShowXmlPreview((p) => !p)}
-                className="text-xs font-medium text-indigo-600 hover:text-indigo-700"
-              >
-                {showXmlPreview ? 'Hide Tally XML Preview' : 'Preview Tally XML Output'}
-              </button>
-              {showXmlPreview && (
-                <pre className="mt-2 max-h-60 overflow-auto p-3 rounded-xl keep-dark bg-slate-900 text-emerald-300 font-mono text-[10px] leading-4">
-                  {tallyPreview || 'No records to preview.'}
-                </pre>
-              )}
-            </div>
+            {tallyKind ? (
+              <div className="pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowXmlPreview((p) => !p)}
+                  className="text-xs font-medium text-indigo-600 hover:text-indigo-700"
+                >
+                  {showXmlPreview ? 'Hide Tally XML Preview' : 'Preview Tally XML Output'}
+                </button>
+                {showXmlPreview && (
+                  <pre className="mt-2 max-h-60 overflow-auto p-3 rounded-xl keep-dark bg-slate-900 text-emerald-300 font-mono text-[10px] leading-4">
+                    {tallyPreview || 'No records to preview.'}
+                  </pre>
+                )}
+              </div>
+            ) : (
+              <p className="text-[11px] text-slate-500">
+                Tally vouchers come from sales, purchase, return and expense registers; this module keeps none.
+              </p>
+            )}
           </div>
         </div>
       )}

@@ -12,7 +12,7 @@ The ERP runs a manufacturing business from purchase to payment: buy raw material
 ```bash
 npm install
 npm run dev            # http://localhost:5173
-npm test               # 95 tests: parser, engine, access, tenancy, supply-chain flows
+npm test               # 100 tests: parser, engine, access, tenancy, supply-chain flows
 npm run build          # type-check + production bundle in dist/
 npm run omd -- check <file.omd>   # compile a module from the terminal (see LANG.md §1)
 ```
@@ -23,7 +23,7 @@ All data lives in your browser's IndexedDB, one database per branch (`omd_branch
 
 ## 2. Sign in
 
-The login screen is a picker of demo accounts. Pick a person and the role comes with them.
+The login screen is a picker of demo accounts. Pick a person and the role comes with them. On a phone, the menu button at the top left opens the sidebar.
 
 | Person | Workspace | Role | Can |
 |---|---|---|---|
@@ -119,7 +119,7 @@ If a dispatched quantity is corrected (15 instead of 20), the difference goes ba
 - **Operating Expenses** holds electricity, maintenance, rent and wages, with part payments like invoices.
 - The tower's **Payments Pending** zone lists every balance due: customer invoices to collect (from dispatch on) and supplier bills and expenses to pay. **Mark Paid** settles the whole balance.
 - The **Command Center** shows **Receivables Ageing** (0–30, 31–60, 61–90 and 90+ days since invoice or dispatch) and **Bills to Pay**.
-- **Tally XML** exports carry GST on its own ledgers (Output/Input CGST, SGST, IGST), with the party GSTIN, place of supply and HSN, for GSTR-1 and input credit. Only what has happened is exported: dispatched or invoiced sales, received POs and inspected returns. CSV exports put a `'` before text that starts with `=`, `+`, `-` or `@`, so Excel shows it instead of running it.
+- **Tally XML** exports carry GST on its own ledgers (Output/Input CGST, SGST, IGST), with the party GSTIN, place of supply and HSN, for GSTR-1 and input credit. Only what has happened is exported: dispatched or invoiced sales, received POs, inspected returns (credit notes that reverse their GST) and expenses (journals against Expenses Payable). Masters and production logs have no Tally export. The vouchers carry the company name from **Workspace Settings → Branding**; make it match the company's name in Tally. CSV exports put a `'` before text that starts with `=`, `+`, `-` or `@`, so Excel shows it instead of running it.
 
 ### Count stock (Stock Counts & Adjustments)
 

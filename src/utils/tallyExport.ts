@@ -22,18 +22,32 @@ function toTallyDate(dateStr: unknown): string {
   return `${y}${mo}${d}`;
 }
 
+/**
+ * The Tally voucher a module's records become: sales, purchases, returns (credit notes) and
+ * expenses (journals). Masters and production logs keep no vouchers, so they get null.
+ */
+export function tallyVoucherType(config: OmdConfig): 'Sales' | 'Purchase' | 'Credit Note' | 'Journal' | null {
+  const { store, branch } = config.database;
+  // "purchase_orders" contains "order": decide purchase first, or POs export as sales vouchers.
+  if (store.includes('purchase')) return 'Purchase';
+  if (store.includes('order') || branch.includes('sales')) return 'Sales';
+  if (store === 'returns') return 'Credit Note';
+  if (store === 'expenses') return 'Journal';
+  return null;
+}
+
+/** companyName must match the company's name in Tally (Workspace Settings → Branding). */
 export function generateTallyXml(
   config: OmdConfig,
   records: RecordData[],
-  companyName = 'Apex Precision Fasteners Pvt Ltd',
+  companyName = 'Apex Precision Fasteners',
 ): string {
   const pk = config.database.primary_key;
-  const store = config.database.store;
-  // "purchase_orders" contains "order": decide purchase first, or POs export as sales vouchers.
-  const isPurchase = store.includes('purchase');
-  const isSales = !isPurchase && (store.includes('order') || config.database.branch.includes('sales'));
-  const isReturn = store === 'returns';
-  const vchType = isSales ? 'Sales' : isPurchase ? 'Purchase' : isReturn ? 'Credit Note' : 'Stock Journal';
+  const vchType = tallyVoucherType(config);
+  const isSales = vchType === 'Sales';
+  const isPurchase = vchType === 'Purchase';
+  const isReturn = vchType === 'Credit Note';
+  const isExpense = vchType === 'Journal';
   // Tally signs: a debit is ISDEEMEDPOSITIVE Yes with a negative amount.
   const ledger = (name: unknown, amount: number, debit: boolean) =>
     amount > 0
@@ -54,23 +68,18 @@ export function generateTallyXml(
     return true;
   };
 
-  const messages = records.filter(happened).map((rec) => {
+  const messages = (vchType ? records.filter(happened) : []).map((rec) => {
     const vchNumber = escapeXml(rec[pk] ?? '');
     const vchDate = toTallyDate(
-      rec.invoiced_at ?? rec.received_at ?? rec.inspected_at ?? rec.order_date ?? rec.created_at ?? rec.last_cleaned_date,
+      rec.invoiced_at ?? rec.received_at ?? rec.inspected_at ?? rec.order_date ?? rec.created_at,
     );
     const outlet = escapeXml(rec.outlet_id ?? rec.cluster_id ?? 'OUTLET-A');
+    // An expense bill is owed until paid; its payments are booked in Tally against Expenses Payable.
     const party = escapeXml(
-      rec.customer_name ?? rec.supplier_name ?? rec.material_name ?? `Shop Floor (${outlet})`,
+      isExpense ? 'Expenses Payable' : (rec.customer_name ?? rec.supplier_name ?? `Cash (${outlet})`),
     );
 
-    const amount = Number(
-      rec.order_total_inr ??
-        rec.bill_total_inr ??
-        rec.credit_note_inr ??
-        rec.stock_value_inr ??
-        (Number(rec.qty_issued_kg ?? 0) * Number(rec.unit_cost_inr ?? 0) || 0),
-    );
+    const amount = Number(rec.order_total_inr ?? rec.bill_total_inr ?? rec.credit_note_inr ?? rec.amount_inr ?? 0);
     const total = Number.isFinite(amount) ? amount : 0;
     // GST is kept on its own ledgers so the CA can file GSTR-1 / claim input credit from the import.
     const cgst = Number(rec.cgst_inr) || 0;
@@ -81,27 +90,27 @@ export function generateTallyXml(
     const pos = rec.place_of_supply ?? rec.supplier_state;
     const placeOfSupply = pos ? `\n          <PLACEOFSUPPLY>${escapeXml(String(pos).replace(/_/g, ' '))}</PLACEOFSUPPLY>` : '';
 
-    const inventoryXml = `
+    const inventoryXml = isExpense
+      ? ''
+      : `
           <ALLINVENTORYENTRIES.LIST>
-            <STOCKITEMNAME>${escapeXml(
-              rec.fg_sku ?? rec.material_name ?? rec.material_sku ?? rec.machine_code ?? 'Operational Item',
-            )}</STOCKITEMNAME>
+            <STOCKITEMNAME>${escapeXml(rec.fg_sku ?? rec.material_name ?? rec.material_sku ?? '')}</STOCKITEMNAME>
             <ISDEEMEDPOSITIVE>${isPurchase || isReturn ? 'Yes' : 'No'}</ISDEEMEDPOSITIVE>${
               rec.hsn_code ? `\n            <GSTHSNCODE>${escapeXml(rec.hsn_code)}</GSTHSNCODE>` : ''
             }
             <AMOUNT>${taxable.toFixed(2)}</AMOUNT>
-            <ACTUALQTY>${Number(rec.qty_pcs ?? rec.accepted_qty_kg ?? rec.qty_returned_pcs ?? rec.good_output_pcs ?? (rec.batch_id ? 0 : rec.available_stock_kg ?? 1))}</ACTUALQTY>
+            <ACTUALQTY>${Number(rec.qty_pcs ?? rec.accepted_qty_kg ?? rec.qty_returned_pcs ?? 0)}</ACTUALQTY>
           </ALLINVENTORYENTRIES.LIST>`;
 
-    // Sales: party Dr, sales + output GST Cr. Purchase / credit note: the other way round.
-    const partyIsDebit = isSales || (!isPurchase && !isReturn);
+    // Sales: party Dr, sales + output GST Cr. Purchase, credit note and expense: the other way round.
+    const partyIsDebit = isSales;
     const book = isSales
-      ? 'Fasteners Sales A/c'
+      ? 'Sales A/c'
       : isPurchase
-        ? 'Raw Material Purchases A/c'
+        ? 'Purchases A/c'
         : isReturn
           ? 'Sales Returns A/c'
-          : 'Manufacturing Consumption A/c';
+          : `${String(rec.category ?? 'Operating Expenses').replace(/_/g, ' ')} A/c`;
     const side = isSales ? 'Output' : 'Input';
     const taxSide = isReturn ? 'Output' : side;
 
@@ -184,6 +193,7 @@ export function exportModuleData(
   config: OmdConfig,
   records: RecordData[],
   format: 'csv' | 'json' | 'tally_xml' | 'xlsx',
+  companyName?: string,
 ): void {
   const base = `${config.database.branch}_${config.database.store}`;
   if (format === 'json') {
@@ -196,7 +206,7 @@ export function exportModuleData(
   }
   if (format === 'tally_xml') {
     triggerDownload(
-      generateTallyXml(config, records),
+      generateTallyXml(config, records, companyName),
       `${base}_tally.xml`,
       'application/xml',
     );

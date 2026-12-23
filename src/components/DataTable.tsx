@@ -22,6 +22,7 @@ import {
 } from '../omd/evaluator';
 import { FieldSchema, OmdConfig, WorkflowTransition } from '../omd/types';
 import { DemoUser } from '../types/auth';
+import { tallyVoucherType } from '../utils/tallyExport';
 
 interface DataTableProps {
   config: OmdConfig;
@@ -172,7 +173,9 @@ export const DataTable: React.FC<DataTableProps> = ({
   }, [records, search, visibleColumns, config.views_meta?.default_sort, sortBy]);
 
   const pkField = config.database.primary_key;
-  const exportsList = config.views_meta?.exports ?? ['csv', 'json'];
+  const exportsList = (config.views_meta?.exports ?? ['csv', 'json']).filter(
+    (fmt) => fmt !== 'tally_xml' || tallyVoucherType(config),
+  );
   const canExport =
     !config.views_meta?.export_roles ||
     config.views_meta.export_roles.includes(currentRole);

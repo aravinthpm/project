@@ -1,9 +1,9 @@
 import 'fake-indexeddb/auto';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { branchManager } from '../../db/branchManager';
 import { DEFAULT_MODULES, ensureDemoSeeded, isDemoDataOutdated } from '../../db/seedData';
 import { DEMO_USERS } from '../../types/auth';
-import { recordsToCsv, sampleTemplateRow } from '../../utils/tallyExport';
+import { generateTallyXml, recordsToCsv, sampleTemplateRow, tallyVoucherType } from '../../utils/tallyExport';
 import { traceLot } from '../../utils/lotTrace';
 import { computeRecordFields, RecordData } from '../evaluator';
 import { parseOmd } from '../parser';
@@ -253,6 +253,7 @@ describe('pieces at a vendor are not sellable stock', () => {
 
     // The stage helper the tower uses goes through the workflow too.
     await branchManager.advanceVendorWorkStage(cfg('vendor_works'), fwd, 'Returned', 'Call', 'Lab done', supervisor, 48, undefined, modules);
+    expect((await row('vendor_works', String(fwd.work_id))).last_update_note).toBe('Lab done');
     now = await fg();
     expect(Number(now.available_pcs)).toBe(Number(start.available_pcs) - 500 + 440 + 48);
     expect(Number(now.at_vendor_pcs)).toBe(Number(start.at_vendor_pcs));
@@ -293,6 +294,7 @@ describe('customer returns and part payments', () => {
       outletB,
     );
     expect(rma.credit_note_inr).toBe(271.4);
+    expect([rma.taxable_value_inr, rma.cgst_inr, rma.sgst_inr, rma.igst_inr]).toEqual([230, 20.7, 20.7, null]);
     await run('customer_returns', rma, 'inspect', owner, { qty_restock_pcs: 15 });
     expect(await num('finished_goods', 'FG-003', 'available_pcs')).toBe(fgBefore + 15);
     const credited = await row('outlet_sales', 'INV-2026-0002');
@@ -383,7 +385,7 @@ describe('Tally export carries GST on its own ledgers', () => {
     expect(xml).toContain('<PARTYGSTIN>27AABCB4521K1Z3</PARTYGSTIN>');
     expect(xml).toContain('<PLACEOFSUPPLY>Maharashtra</PLACEOFSUPPLY>');
     expect(xml).toMatch(/<LEDGERNAME>Bharat Auto Components Pvt Ltd<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>Yes<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>-17641.00/);
-    expect(xml).toMatch(/Fasteners Sales A\/c<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>No<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>14950.00/);
+    expect(xml).toMatch(/>Sales A\/c<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>No<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>14950.00/);
     expect(xml).toMatch(/Output CGST<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>No<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>1345.50/);
     expect(xml).not.toContain('Output IGST');
     expect(xml).toContain('<GSTHSNCODE>7318</GSTHSNCODE>');
@@ -421,7 +423,11 @@ describe('engine-side validation', () => {
 });
 
 describe('one write at a time', () => {
-  it('posts a double-clicked dispatch once', async () => {
+  it.each([
+    ['Web Locks', false],
+    ['no Web Locks (plain http)', true],
+  ])('posts a double-clicked dispatch once (%s)', async (_name, hideLocks) => {
+    if (hideLocks) vi.stubGlobal('navigator', {});
     const before = await num('finished_goods', 'FG-003', 'available_pcs');
     const { savedRecord: order } = await create(
       'outlet_sales',
@@ -432,8 +438,17 @@ describe('one write at a time', () => {
       run('outlet_sales', order, 'dispatch_order', owner),
       run('outlet_sales', order, 'dispatch_order', owner),
     ]);
+    vi.unstubAllGlobals();
     expect(clicks.map((c) => c.status).sort()).toEqual(['fulfilled', 'rejected']);
     expect(await num('finished_goods', 'FG-003', 'available_pcs')).toBe(before - 100);
+  });
+
+  it('opens a branch database once when screens ask for it together', async () => {
+    const [a, b] = await Promise.all([
+      branchManager.openBranchDb('race_test_branch', 'things', 'id'),
+      branchManager.openBranchDb('race_test_branch', 'things', 'id'),
+    ]);
+    expect(a).toBe(b);
   });
 });
 
@@ -459,6 +474,7 @@ describe('payments are written only by Record Payment', () => {
     expect([(edited.payments as RecordData[]).length, edited.amount_paid_inr]).toEqual([1, 20]);
     const { savedRecord: sent } = await run('outlet_sales', stale, 'dispatch_order', owner);
     expect([(sent.payments as RecordData[]).length, sent.amount_paid_inr]).toEqual([1, 20]);
+    expect(sent.customer_name).toBe('Stale Tab Ltd'); // the step doesn't put back the older screen's name
   });
 });
 
@@ -543,5 +559,58 @@ describe('an app update never wipes the browser', () => {
     expect(await row('outlet_sales', String(savedRecord.order_id))).toBeTruthy();
     await branchManager.setSeedVersion(version);
     expect(await isDemoDataOutdated()).toBe(false);
+  });
+});
+
+describe('Tally gets only real vouchers, and each one balances', () => {
+  const signed = (xml: string) =>
+    xml.split('<VOUCHER ').slice(1).map((v) => {
+      const amounts = [...v.matchAll(/<ALLLEDGERENTRIES\.LIST>[\s\S]*?<AMOUNT>(-?[\d.]+)<\/AMOUNT>/g)].map((m) => Number(m[1]));
+      return { id: /<VOUCHERNUMBER>([^<]*)</.exec(v)?.[1], sum: amounts.reduce((a, b) => a + b, 0), lines: amounts.length };
+    });
+
+  it('books sales, purchases, credit notes and expenses; not masters or production logs', () => {
+    expect(['raw_materials', 'daily_batch_log', 'machines', 'finished_goods', 'stock_counts'].map((id) => tallyVoucherType(cfg(id)))).toEqual([
+      null, null, null, null, null,
+    ]);
+    expect(['outlet_sales', 'purchase_orders', 'customer_returns', 'expenses_ledger'].map((id) => tallyVoucherType(cfg(id)))).toEqual([
+      'Sales', 'Purchase', 'Credit Note', 'Journal',
+    ]);
+    expect(generateTallyXml(cfg('raw_materials'), [{ sku_code: 'RM-001', stock_value_inr: 100 }])).not.toContain('<VOUCHER');
+  });
+
+  it('balances every voucher of both companies, credit notes with their GST', async () => {
+    for (const id of ['outlet_sales', 'purchase_orders', 'customer_returns', 'expenses_ledger', 'cl_sales_orders', 'cl_purchase_orders', 'cl_customer_returns', 'cl_expenses']) {
+      const c = cfg(id);
+      const rows = await branchManager.readBranchSnapshot(c);
+      // Open returns and POs don't export: inspect / receive them on paper first.
+      const paper: Record<string, (r: RecordData) => RecordData> = {
+        returns: (r) => ({ ...r, status: 'Inspected', qty_restock_pcs: 0 }),
+        purchase_orders: (r) => ({ ...r, po_status: 'Received', received_qty_kg: r.ordered_qty_kg, accepted_qty_kg: r.ordered_qty_kg }),
+      };
+      const done = paper[c.database.store];
+      const ready = done ? rows.map((r) => computeRecordFields(c.schema, done(r), c.sub_schemas)) : rows;
+      const vouchers = signed(generateTallyXml(c, ready));
+      expect(vouchers.length, id).toBeGreaterThan(0);
+      for (const v of vouchers) {
+        expect(v.lines, `${id} ${v.id}`).toBeGreaterThan(1);
+        expect(Math.abs(v.sum), `${id} ${v.id}`).toBeLessThan(0.005);
+      }
+    }
+  });
+
+  it('books an expense as a journal against Expenses Payable, and a return with output GST', async () => {
+    const exp = generateTallyXml(cfg('expenses_ledger'), [{ expense_id: 'EXP-T', category: 'Electricity_Bill', amount_inr: 4200 }]);
+    expect(exp).toContain('<VOUCHER VCHTYPE="Journal" ACTION="Create">');
+    expect(exp).toMatch(/Expenses Payable<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>No<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>4200.00/);
+    expect(exp).toMatch(/Electricity Bill A\/c<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>Yes<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>-4200.00/);
+    expect(exp).not.toContain('ALLINVENTORYENTRIES');
+
+    const c = cfg('customer_returns');
+    const rma = (await branchManager.readBranchSnapshot(c)).find((r) => r.rma_id === 'RMA-2026-0001')!;
+    const credit = generateTallyXml(c, [{ ...rma, status: 'Inspected' }], 'Apex Precision Fasteners Pvt Ltd');
+    expect(credit).toMatch(/Output CGST<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>Yes<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>-70.20/);
+    expect(credit).toMatch(/Sales Returns A\/c<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>Yes<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>-780.00/);
+    expect(credit).toContain('<SVCURRENTCOMPANY>Apex Precision Fasteners Pvt Ltd</SVCURRENTCOMPANY>');
   });
 });

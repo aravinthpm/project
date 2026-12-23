@@ -6,6 +6,7 @@ import {
   Database,
   GitBranch,
   Layers,
+  Menu,
   Moon,
   Settings,
   ShieldAlert,
@@ -75,6 +76,7 @@ export function App() {
   const [isInitializing, setIsInitializing] = useState(true);
   const [loadingScreen, setLoadingScreen] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
+  const [navOpen, setNavOpen] = useState(false); // phones: the sidebar is a drawer
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
   const [branding, setBranding] = useState<CompanyBranding | null>(null);
   const [dashboardLayout, setDashboardLayout] = useState<DashboardLayoutConfig | null>(
@@ -614,33 +616,53 @@ export function App() {
 
   return (
     <div className="min-h-screen flex bg-slate-50 text-slate-900">
-      <Sidebar
-        currentUser={currentUser}
-        modules={modules}
-        activeSection={activeSection}
-        activeModuleId={activeModule?.id ?? ''}
-        pendingGovernanceCount={pendingGovCount}
-        branding={branding}
-        onSelectSection={(sec, modId) => {
-          if (modId) return openModule(modId);
-          setActiveSection(sec);
-          setBanner(null);
-        }}
-        onOpenNewModule={() => setIsNewModalOpen(true)}
-        onOpenWorkspaceSettings={(modId) =>
-          setSettingsModal({ open: true, tab: 'workspace', moduleId: modId })
-        }
-        onOpenBrandingSettings={() =>
-          setSettingsModal({ open: true, tab: 'branding', moduleId: activeModule?.id })
-        }
-        onResetDemo={handleResetDemo}
-        isResetting={isResetting}
-      />
+      {/* Below md the sidebar slides over the page from the header's menu button. */}
+      <div className={`${navOpen ? 'block' : 'hidden'} fixed inset-y-0 left-0 z-40 md:static md:block md:shrink-0`}>
+        <Sidebar
+          currentUser={currentUser}
+          modules={modules}
+          activeSection={activeSection}
+          activeModuleId={activeModule?.id ?? ''}
+          pendingGovernanceCount={pendingGovCount}
+          branding={branding}
+          onSelectSection={(sec, modId) => {
+            setNavOpen(false);
+            if (modId) return openModule(modId);
+            setActiveSection(sec);
+            setBanner(null);
+          }}
+          onOpenNewModule={() => setIsNewModalOpen(true)}
+          onOpenWorkspaceSettings={(modId) =>
+            setSettingsModal({ open: true, tab: 'workspace', moduleId: modId })
+          }
+          onOpenBrandingSettings={() =>
+            setSettingsModal({ open: true, tab: 'branding', moduleId: activeModule?.id })
+          }
+          onResetDemo={handleResetDemo}
+          isResetting={isResetting}
+        />
+      </div>
+      {navOpen && (
+        <button
+          type="button"
+          aria-label="Close menu"
+          onClick={() => setNavOpen(false)}
+          className="fixed inset-0 z-30 bg-black/40 md:hidden"
+        />
+      )}
 
       <main className="flex-1 min-w-0 flex flex-col">
         {/* Global Top Header */}
-        <header className="bg-white border-b border-slate-200 px-6 py-3 sticky top-0 z-20">
+        <header className="bg-white border-b border-slate-200 px-3 md:px-6 py-3 sticky top-0 z-20">
           <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4">
+            <button
+              type="button"
+              aria-label="Open menu"
+              onClick={() => setNavOpen(true)}
+              className="md:hidden p-2 -ml-1 rounded-lg text-slate-600 hover:bg-slate-100"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
             <QuickJumpBar
               targets={quickJumpTargets}
               onSelectTarget={(target, filterQuery) =>
@@ -824,6 +846,7 @@ export function App() {
               <ImportExportHub
                 currentUser={currentUser}
                 modules={modules}
+                companyName={branding?.name}
                 onImportComplete={(modId) => {
                   setActiveModuleId(modId);
                 }}
@@ -913,7 +936,7 @@ export function App() {
                             ? (rec) => void handleMarkRecordPaid(rec)
                             : undefined
                         }
-                        onExport={(fmt) => exportModuleData(config, records, fmt)}
+                        onExport={(fmt) => exportModuleData(config, records, fmt, branding?.name)}
                       />
                     </>
                   )}
