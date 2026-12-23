@@ -65,6 +65,9 @@ function serializeField(f: FieldSchema, indent = '  '): string[] {
   if (f.suggest_from_history) {
     lines.push(`${indent}  suggest_from_history: true`);
   }
+  if (f.readonly) lines.push(`${indent}  readonly: true`);
+  if (f.posted_only) lines.push(`${indent}  posted_only: true`);
+  if (f.pattern) lines.push(`${indent}  pattern: ${q(f.pattern)}`);
   lines.push(`${indent}  show_in_form: ${f.show_in_form}`);
   lines.push(`${indent}  show_in_table: ${f.show_in_table}`);
   lines.push(`${indent}}`);
@@ -198,6 +201,9 @@ export function serializeOmd(config: OmdConfig): string {
     if (config.workflow.lock_editing_in.length > 0) {
       out.push(`  lock_editing_in: ${qArr(config.workflow.lock_editing_in)}`);
     }
+    if (config.workflow.editable_when_locked?.length) {
+      out.push(`  editable_when_locked: ${qArr(config.workflow.editable_when_locked)}`);
+    }
     for (const tr of config.workflow.transitions) {
       out.push(`  transition ${q(tr.name)} {`);
       out.push(`    from: ${tr.from.length === 1 ? q(tr.from[0]) : qArr(tr.from)}`);
@@ -205,6 +211,7 @@ export function serializeOmd(config: OmdConfig): string {
       out.push(`    label: ${q(tr.label)}`);
       out.push(`    allowed_roles: ${qArr(tr.allowed_roles)}`);
       if (tr.requires?.length) out.push(`    requires: ${qArr(tr.requires)}`);
+      if (tr.not_by_creator) out.push('    not_by_creator: true');
       out.push('  }');
     }
     out.push('}', '');

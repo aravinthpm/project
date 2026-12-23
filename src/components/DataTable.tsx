@@ -22,6 +22,7 @@ import {
 } from '../omd/evaluator';
 import { FieldSchema, OmdConfig, WorkflowTransition } from '../omd/types';
 import { DemoUser } from '../types/auth';
+import { tallyVoucherType } from '../utils/tallyExport';
 
 interface DataTableProps {
   config: OmdConfig;
@@ -118,6 +119,11 @@ export const DataTable: React.FC<DataTableProps> = ({
   const canDelete = config.access.can_delete.includes(currentRole);
   const hasWorkflow = Boolean(config.workflow);
   const hasGovernance = Boolean(config.governance);
+  const hasPaymentLines = config.sub_schemas.some((t) => t.name === 'payments');
+  // Fields a closed record still takes (e.g. a mill cert that arrives after receipt).
+  const lockedEditable = (config.workflow?.editable_when_locked ?? []).filter((n) =>
+    config.schema.some((f) => f.name === n && f.show_in_form),
+  );
   const showActions = canCreate || canEdit || canDelete || hasWorkflow || hasGovernance;
 
   const visibleColumns: FieldSchema[] = useMemo(
@@ -167,7 +173,9 @@ export const DataTable: React.FC<DataTableProps> = ({
   }, [records, search, visibleColumns, config.views_meta?.default_sort, sortBy]);
 
   const pkField = config.database.primary_key;
-  const exportsList = config.views_meta?.exports ?? ['csv', 'json'];
+  const exportsList = (config.views_meta?.exports ?? ['csv', 'json']).filter(
+    (fmt) => fmt !== 'tally_xml' || tallyVoucherType(config),
+  );
   const canExport =
     !config.views_meta?.export_roles ||
     config.views_meta.export_roles.includes(currentRole);
@@ -445,16 +453,17 @@ export const DataTable: React.FC<DataTableProps> = ({
                           {Boolean(
                             onMarkPaid &&
                               canEdit &&
-                              rec.payment_status &&
-                              String(rec.payment_status) !== 'Paid',
+                              (hasPaymentLines
+                                ? Number(rec.balance_due_inr) > 0
+                                : rec.payment_status && String(rec.payment_status) !== 'Paid'),
                           ) && (
                               <button
                                 type="button"
                                 onClick={() => onMarkPaid?.(rec)}
                                 className="px-2 py-1 rounded-md text-[11px] font-medium bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 transition-colors"
-                                title="Mark payment settled & stamp paid_at"
+                                title={hasPaymentLines ? 'Record money received or paid (part or full)' : 'Mark payment settled & stamp paid_at'}
                               >
-                                Mark Paid
+                                {hasPaymentLines ? 'Record Payment' : 'Mark Paid'}
                               </button>
                             )}
 
@@ -468,6 +477,16 @@ export const DataTable: React.FC<DataTableProps> = ({
                               >
                                 <ShieldAlert className="w-3 h-3" />
                                 Propose CR
+                              </button>
+                            ) : canEdit && lockedEditable.length > 0 ? (
+                              <button
+                                type="button"
+                                onClick={() => onEditRecord(rec)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-slate-600 bg-slate-100 hover:bg-slate-200"
+                                title={`${currentState}: only ${lockedEditable.join(', ')} can still change`}
+                              >
+                                <Lock className="w-3 h-3" />
+                                Edit notes
                               </button>
                             ) : (
                               <span

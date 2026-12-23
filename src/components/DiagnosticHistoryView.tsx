@@ -1,17 +1,20 @@
 import React, { useEffect, useState } from 'react';
-import { Clock, Cpu, History, Layers } from 'lucide-react';
+import { Clock, Cpu, GitBranch, History, Layers } from 'lucide-react';
 import { branchManager } from '../db/branchManager';
-import { AssetHistoryEvent, StaticChangeRecord } from '../omd/types';
+import { AssetHistoryEvent, OmdModuleRecord, StaticChangeRecord } from '../omd/types';
 import { DemoUser } from '../types/auth';
+import { LotTrace } from './LotTrace';
 
 interface DiagnosticHistoryViewProps {
   currentUser: DemoUser;
+  modules: OmdModuleRecord[];
 }
 
 export const DiagnosticHistoryView: React.FC<DiagnosticHistoryViewProps> = ({
   currentUser,
+  modules,
 }) => {
-  const [tab, setTab] = useState<'static' | 'asset'>('static');
+  const [tab, setTab] = useState<'static' | 'asset' | 'trace'>('static');
   const [staticLogs, setStaticLogs] = useState<StaticChangeRecord[]>([]);
   const [assetLogs, setAssetLogs] = useState<AssetHistoryEvent[]>([]);
 
@@ -72,10 +75,22 @@ export const DiagnosticHistoryView: React.FC<DiagnosticHistoryViewProps> = ({
             <Cpu className="w-3.5 h-3.5 text-indigo-600" />
             Asset Maintenance &amp; Run Logs ({assetLogs.length})
           </button>
+          <button
+            type="button"
+            onClick={() => setTab('trace')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium ${
+              tab === 'trace' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+            }`}
+          >
+            <GitBranch className="w-3.5 h-3.5 text-emerald-600" />
+            Lot Trace
+          </button>
         </div>
       </div>
 
-      {tab === 'static' ? (
+      {tab === 'trace' ? (
+        <LotTrace currentUser={currentUser} modules={modules} />
+      ) : tab === 'static' ? (
         <div className="bg-white rounded-xl border border-slate-200 shadow-xs divide-y divide-slate-100 overflow-hidden">
           {staticLogs.length === 0 ? (
             <div className="p-10 text-center text-xs text-slate-400">

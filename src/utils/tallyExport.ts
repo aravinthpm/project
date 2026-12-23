@@ -22,61 +22,97 @@ function toTallyDate(dateStr: unknown): string {
   return `${y}${mo}${d}`;
 }
 
+/**
+ * The Tally voucher a module's records become: sales, purchases, returns (credit notes) and
+ * expenses (journals). Masters and production logs keep no vouchers, so they get null.
+ */
+export function tallyVoucherType(config: OmdConfig): 'Sales' | 'Purchase' | 'Credit Note' | 'Journal' | null {
+  const { store, branch } = config.database;
+  // "purchase_orders" contains "order": decide purchase first, or POs export as sales vouchers.
+  if (store.includes('purchase')) return 'Purchase';
+  if (store.includes('order') || branch.includes('sales')) return 'Sales';
+  if (store === 'returns') return 'Credit Note';
+  if (store === 'expenses') return 'Journal';
+  return null;
+}
+
+/** companyName must match the company's name in Tally (Workspace Settings → Branding). */
 export function generateTallyXml(
   config: OmdConfig,
   records: RecordData[],
-  companyName = 'Apex Precision Fasteners Pvt Ltd',
+  companyName = 'Apex Precision Fasteners',
 ): string {
   const pk = config.database.primary_key;
-  const isSales =
-    config.database.store.includes('order') ||
-    config.database.branch.includes('sales');
-  const vchType = isSales ? 'Sales' : 'Stock Journal';
+  const vchType = tallyVoucherType(config);
+  const isSales = vchType === 'Sales';
+  const isPurchase = vchType === 'Purchase';
+  const isReturn = vchType === 'Credit Note';
+  const isExpense = vchType === 'Journal';
+  // Tally signs: a debit is ISDEEMEDPOSITIVE Yes with a negative amount.
+  const ledger = (name: unknown, amount: number, debit: boolean) =>
+    amount > 0
+      ? `
+          <ALLLEDGERENTRIES.LIST>
+            <LEDGERNAME>${escapeXml(name)}</LEDGERNAME>
+            <ISDEEMEDPOSITIVE>${debit ? 'Yes' : 'No'}</ISDEEMEDPOSITIVE>
+            <AMOUNT>${debit ? '-' : ''}${amount.toFixed(2)}</AMOUNT>
+          </ALLLEDGERENTRIES.LIST>`
+      : '';
 
-  const messages = records.map((rec) => {
+  // Only what has happened becomes a voucher: no draft orders, open POs or uninspected returns.
+  const sf = config.workflow?.state_field;
+  const happened = (r: RecordData) => {
+    if (!sf) return true;
+    if (isPurchase) return r[sf] === 'Received';
+    if (isSales || isReturn) return r[sf] !== config.workflow?.initial;
+    return true;
+  };
+
+  const messages = (vchType ? records.filter(happened) : []).map((rec) => {
     const vchNumber = escapeXml(rec[pk] ?? '');
-    const vchDate = toTallyDate(rec.order_date ?? rec.last_cleaned_date);
-    const outlet = escapeXml(rec.outlet_id ?? 'OUTLET-A');
+    const vchDate = toTallyDate(
+      rec.invoiced_at ?? rec.received_at ?? rec.inspected_at ?? rec.order_date ?? rec.created_at,
+    );
+    const outlet = escapeXml(rec.outlet_id ?? rec.cluster_id ?? 'OUTLET-A');
+    // An expense bill is owed until paid; its payments are booked in Tally against Expenses Payable.
     const party = escapeXml(
-      rec.customer_name ?? rec.material_name ?? `Shop Floor (${outlet})`,
+      isExpense ? 'Expenses Payable' : (rec.customer_name ?? rec.supplier_name ?? `Cash (${outlet})`),
     );
 
-    const amount = Number(
-      rec.order_total_inr ??
-        rec.stock_value_inr ??
-        (Number(rec.qty_issued_kg ?? 0) * Number(rec.unit_cost_inr ?? 0) || 0),
-    );
-    const safeAmount = Number.isFinite(amount) ? amount.toFixed(2) : '0.00';
+    const amount = Number(rec.order_total_inr ?? rec.bill_total_inr ?? rec.credit_note_inr ?? rec.amount_inr ?? 0);
+    const total = Number.isFinite(amount) ? amount : 0;
+    // GST is kept on its own ledgers so the CA can file GSTR-1 / claim input credit from the import.
+    const cgst = Number(rec.cgst_inr) || 0;
+    const sgst = Number(rec.sgst_inr) || 0;
+    const igst = Number(rec.igst_inr) || 0;
+    const taxable = Math.max(0, total - cgst - sgst - igst);
+    const gstin = rec.customer_gstin ? `\n          <PARTYGSTIN>${escapeXml(rec.customer_gstin)}</PARTYGSTIN>` : '';
+    const pos = rec.place_of_supply ?? rec.supplier_state;
+    const placeOfSupply = pos ? `\n          <PLACEOFSUPPLY>${escapeXml(String(pos).replace(/_/g, ' '))}</PLACEOFSUPPLY>` : '';
 
-    const items = Array.isArray(rec.items) ? (rec.items as RecordData[]) : [];
-    const inventoryXml =
-      items.length > 0
-        ? items
-            .map((it) => {
-              const itemName = escapeXml(it.sku_name ?? 'Fastener Item');
-              const qty = Number(it.qty_pcs ?? 0);
-              const rate = Number(it.rate_inr ?? 0).toFixed(2);
-              const total = Number(it.line_total ?? qty * Number(rate)).toFixed(2);
-              return `
+    const inventoryXml = isExpense
+      ? ''
+      : `
           <ALLINVENTORYENTRIES.LIST>
-            <STOCKITEMNAME>${itemName}</STOCKITEMNAME>
-            <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
-            <RATE>${rate}/pcs</RATE>
-            <AMOUNT>${total}</AMOUNT>
-            <ACTUALQTY>${qty} pcs</ACTUALQTY>
-            <BILLEDQTY>${qty} pcs</BILLEDQTY>
+            <STOCKITEMNAME>${escapeXml(rec.fg_sku ?? rec.material_name ?? rec.material_sku ?? '')}</STOCKITEMNAME>
+            <ISDEEMEDPOSITIVE>${isPurchase || isReturn ? 'Yes' : 'No'}</ISDEEMEDPOSITIVE>${
+              rec.hsn_code ? `\n            <GSTHSNCODE>${escapeXml(rec.hsn_code)}</GSTHSNCODE>` : ''
+            }
+            <AMOUNT>${taxable.toFixed(2)}</AMOUNT>
+            <ACTUALQTY>${Number(rec.qty_pcs ?? rec.accepted_qty_kg ?? rec.qty_returned_pcs ?? 0)}</ACTUALQTY>
           </ALLINVENTORYENTRIES.LIST>`;
-            })
-            .join('')
-        : `
-          <ALLINVENTORYENTRIES.LIST>
-            <STOCKITEMNAME>${escapeXml(
-              rec.fg_sku ?? rec.material_name ?? rec.material_sku ?? rec.machine_code ?? 'Operational Item',
-            )}</STOCKITEMNAME>
-            <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
-            <AMOUNT>${safeAmount}</AMOUNT>
-            <ACTUALQTY>${Number(rec.qty_pcs ?? rec.good_output_pcs ?? (rec.batch_id ? 0 : rec.available_stock_kg ?? 1))}</ACTUALQTY>
-          </ALLINVENTORYENTRIES.LIST>`;
+
+    // Sales: party Dr, sales + output GST Cr. Purchase, credit note and expense: the other way round.
+    const partyIsDebit = isSales;
+    const book = isSales
+      ? 'Sales A/c'
+      : isPurchase
+        ? 'Purchases A/c'
+        : isReturn
+          ? 'Sales Returns A/c'
+          : `${String(rec.category ?? 'Operating Expenses').replace(/_/g, ' ')} A/c`;
+    const side = isSales ? 'Output' : 'Input';
+    const taxSide = isReturn ? 'Output' : side;
 
     return `
       <TALLYMESSAGE xmlns:UDF="TallyUDF">
@@ -84,19 +120,17 @@ export function generateTallyXml(
           <DATE>${vchDate}</DATE>
           <VOUCHERTYPENAME>${vchType}</VOUCHERTYPENAME>
           <VOUCHERNUMBER>${vchNumber}</VOUCHERNUMBER>
-          <PARTYLEDGERNAME>${party}</PARTYLEDGERNAME>
+          <PARTYLEDGERNAME>${party}</PARTYLEDGERNAME>${gstin}${placeOfSupply}
           <COSTCENTRENAME>${outlet}</COSTCENTRENAME>
-          <NARRATION>Exported from .omd branch ${escapeXml(config.database.branch)} (${vchNumber})</NARRATION>
-          <ALLLEDGERENTRIES.LIST>
-            <LEDGERNAME>${party}</LEDGERNAME>
-            <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
-            <AMOUNT>-${safeAmount}</AMOUNT>
-          </ALLLEDGERENTRIES.LIST>
-          <ALLLEDGERENTRIES.LIST>
-            <LEDGERNAME>${isSales ? 'Fasteners Sales A/c' : 'Manufacturing Consumption A/c'}</LEDGERNAME>
-            <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
-            <AMOUNT>${safeAmount}</AMOUNT>
-          </ALLLEDGERENTRIES.LIST>${inventoryXml}
+          <NARRATION>Exported from .omd branch ${escapeXml(config.database.branch)} (${vchNumber})</NARRATION>${ledger(
+            party,
+            total,
+            partyIsDebit,
+          )}${ledger(book, taxable, !partyIsDebit)}${ledger(`${taxSide} CGST`, cgst, !partyIsDebit)}${ledger(
+            `${taxSide} SGST`,
+            sgst,
+            !partyIsDebit,
+          )}${ledger(`${taxSide} IGST`, igst, !partyIsDebit)}${inventoryXml}
         </VOUCHER>
       </TALLYMESSAGE>`;
   });
@@ -125,9 +159,11 @@ export function generateTallyXml(
 export function recordsToCsv(config: OmdConfig, records: RecordData[]): string {
   const cols = config.schema.map((f) => f.name);
   const escapeCsv = (val: unknown) => {
-    const str =
+    let str =
       typeof val === 'object' && val !== null ? JSON.stringify(val) : String(val ?? '');
-    if (/[",\n]/.test(str)) {
+    // Text starting with = + - @ runs as a formula in Excel; a leading ' keeps it text.
+    if (typeof val === 'string' && /^[=+\-@\t\r]/.test(str)) str = `'${str}`;
+    if (/[",\n\r]/.test(str)) {
       return `"${str.replace(/"/g, '""')}"`;
     }
     return str;
@@ -157,6 +193,7 @@ export function exportModuleData(
   config: OmdConfig,
   records: RecordData[],
   format: 'csv' | 'json' | 'tally_xml' | 'xlsx',
+  companyName?: string,
 ): void {
   const base = `${config.database.branch}_${config.database.store}`;
   if (format === 'json') {
@@ -169,7 +206,7 @@ export function exportModuleData(
   }
   if (format === 'tally_xml') {
     triggerDownload(
-      generateTallyXml(config, records),
+      generateTallyXml(config, records, companyName),
       `${base}_tally.xml`,
       'application/xml',
     );
@@ -193,56 +230,23 @@ export function exportModuleData(
   triggerDownload(recordsToCsv(config, records), `${base}.csv`, 'text/csv;charset=utf-8');
 }
 
-export function downloadSampleExcelTemplate(config: OmdConfig): void {
-  const isSales = config.database.store === 'outlet_orders';
-  const rows: Record<string, unknown>[] = isSales
-    ? [
-        {
-          outlet_id: 'OUTLET-A',
-          order_date: '2026-12-08',
-          customer_name: 'Kalyani Forge Traders',
-          customer_gstin: '27AABCK1234R1Z5',
-          payment_terms: 'Credit_30D',
-          status: 'Draft',
-          items: JSON.stringify([
-            { sku_name: 'M8x30 SS-304 Bolt', qty_pcs: 1000, rate_inr: 6.5 },
-          ]),
-        },
-        {
-          outlet_id: 'OUTLET-B',
-          order_date: '2026-12-08',
-          customer_name: 'Nashik Auto Spares',
-          customer_gstin: '27AADCN9988K1Z1',
-          payment_terms: 'UPI_NEFT',
-          status: 'Dispatched',
-          items: JSON.stringify([
-            { sku_name: 'M10 EN-8 Hex Nut', qty_pcs: 2000, rate_inr: 4.25 },
-          ]),
-        },
-        {
-          outlet_id: 'OUTLET-C',
-          order_date: '2026-12-08',
-          customer_name: 'Aurangabad Agro Hardware',
-          customer_gstin: '27AAECA5521M1Z8',
-          payment_terms: 'Advance',
-          status: 'Draft',
-          items: JSON.stringify([
-            { sku_name: 'Brass C360 Spacer', qty_pcs: 500, rate_inr: 12.0 },
-          ]),
-        },
-      ]
-    : [
-        Object.fromEntries(
-          config.schema
-            .filter((f) => f.name !== config.database.primary_key && !f.formula)
-            .map((f) => [
-              f.name,
-              f.default ?? (f.db_type === 'integer' || f.db_type === 'float' ? 100 : 'Sample Value'),
-            ]),
-        ),
-      ];
+/** One sample row with the columns an import of this module reads: typed fields, not system ones. */
+export function sampleTemplateRow(config: OmdConfig): Record<string, unknown> {
+  return Object.fromEntries(
+    config.schema
+      .filter((f) => f.name !== config.database.primary_key && !f.formula && !f.readonly)
+      .map((f) => [
+        f.name,
+        f.default ??
+          f.options?.[0] ??
+          f.placeholder ??
+          (['integer', 'float', 'currency'].includes(f.db_type) ? 100 : 'Sample Value'),
+      ]),
+  );
+}
 
-  const ws = XLSX.utils.json_to_sheet(rows);
+export function downloadSampleExcelTemplate(config: OmdConfig): void {
+  const ws = XLSX.utils.json_to_sheet([sampleTemplateRow(config)]);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'import_template');
   XLSX.writeFile(wb, `${config.database.store}_import_template.xlsx`);

@@ -288,3 +288,166 @@ The ten items in "Still open" above stand, except that Excel import now checks `
 3. In dark mode, the pinned actions cell doesn't take the row's hover tint.
 4. `SEED_VERSION` is now 8, so merging re-seeds everyone's local demo data.
 
+
+---
+
+# Closing the open gaps, then the audit fixes
+
+- **Branch:** `close-open-gaps`, on top of `main` (19946d5, after PRs #4 and #5)
+- **Date:** 2026-12-23
+- **Method:**
+  - Closed the ten "Still open" items and the four QA-pass leftovers above.
+  - Then ran a whole-repo audit and a review of this change, and fixed every finding.
+  - Each engine fix has a test that fails without it. Each flow was also clicked through in the browser.
+
+## Verdict
+
+The gaps a plant controller would hit first are closed: stock counts, GST, coil-to-customer traceability, stock at vendors, moving-average cost, returns, part payments and the below-zero check. The audit then found three ways the new work could still lose money or data: a double-click that posted stock twice, an app update that wiped the browser, and Tally exports of sales that never happened. Those are fixed too.
+
+## The open gaps, closed
+
+1. **Stock counts.** New *Stock Counts & Adjustments* module for both companies:
+   - The book figure comes from the system, never from the form.
+   - A reason code is required, and a write-off also needs a note.
+   - A second person approves (`not_by_creator`), and only then is the variance posted.
+   - Stock figures on the masters are `posted_only`, so they change only through postings.
+2. **GST.**
+   - HSN code and GST rate are kept on every item.
+   - Inside the home state the tax is split into CGST + SGST; across states it is IGST. The place of supply (sales) or the supplier's state (POs) decides.
+   - Dispatches above ₹50,000 need an e-way bill.
+   - GSTIN and HSN are format-checked.
+   - Tally XML carries GST on its own ledgers.
+3. **Lot / heat traceability.**
+   - A received PO is a coil lot: the heat no. is recorded at receipt, and the mill cert can be added later.
+   - Each batch material line records its lot, and a batch can't complete without one.
+   - A bulk order ships with its batch.
+   - A new **Lot Trace** tab follows any link in the chain to the whole chain.
+4. **Goods at vendors.** Pieces sent out from a completed batch leave sellable FG and are held as `at_vendor_pcs`. They come back as they return, and can be forwarded from one vendor to the next.
+5. **Moving-average cost.** A receipt re-averages the material's cost/kg before restocking.
+6. **Returns and rejections.**
+   - Customer Returns (RMA) inspects returned pieces, restocks only the good ones and credits the invoice.
+   - At a PO receipt, received and accepted kg are separate, and the rejected kg raise a debit note.
+7. **No clamp at 0.** Every posting a save would make is added up per target row first. A save that would take anything below zero is refused before anything is written. This covers create, steps, edits, deletes and approvals.
+8. **Locks are enforced.** In a `lock_editing_in` state only `editable_when_locked` fields change, through **Edit notes**.
+9. **Excel import is history.**
+   - Imported rows keep their states and post nothing.
+   - Import never overwrites an existing record.
+   - Importing into a module with a workflow or triggers needs an admin.
+10. **Part payments.**
+    - **Record Payment** adds a line each time money comes in, and refuses more than the balance.
+    - Balance due and payment status follow the payments.
+    - The dashboard ages receivables in 0–30, 31–60, 61–90 and 90+ day buckets.
+
+QA-pass leftovers:
+
+- A deleted batch's machine now reads "Freed: … was deleted".
+- An edit that would clamp at zero is now refused (item 7).
+- The pinned actions cell takes the hover tint in dark mode.
+- An app update no longer wipes the browser's data (A2 below).
+
+New language: `readonly`, `posted_only`, `pattern`, `editable_when_locked`, `not_by_creator`, text `requires`, `target.<col>` in trigger values, and `compute_when` leaving a field empty. All are in LANG.md. There are 20 modules, four of them new.
+
+## Audit and review fixes
+
+1. **A double-click posted stock twice (A1).**
+   - Saves now run one at a time.
+   - A workflow step reads the stored status, so the second click is refused and nothing posts twice.
+   - Before the fix, two quick Dispatch clicks took FG-003 from 3,400 to 3,200 for a 100-piece order.
+2. **An app update wiped the browser (A2).** Raising `SEED_VERSION` used to delete every record. Now the records are kept, a red notice says the demo is out of date, and only **Reset Demo Data** erases.
+3. **Tally exported sales that never happened (A3).** Only dispatched or invoiced sales, received POs and inspected returns become vouchers. Draft INV-2026-0003 is no longer booked as a ₹7,552 sale.
+4. **CSV formula injection (A4).** Text that starts with `=`, `+`, `-` or `@` gets a leading `'`, so Excel shows it instead of running it. Numbers stay numbers.
+5. **The sales import template couldn't be imported (A5).** It had made-up columns (`items`, `order_date`, `payment_terms`). Every module's template now lists its own typed fields. The Tally branch that read the `items` field nobody has is deleted.
+6. **IDs said 2026 forever (A6).** The nine hard-coded formats now use `{YYYY}`, and a test guards that no module hard-codes a year again.
+7. **Payments weren't protected (R1).**
+   - Cloning a paid invoice no longer copies its payment. The clone was saved as Paid with nothing received.
+   - A save or step from an older screen can no longer drop a recorded payment.
+   - Totals are recomputed from the stored payments.
+8. **CGST + SGST didn't add up to the GST (R2).**
+   - SGST is now the GST minus the CGST, on sales and POs.
+   - Before, 1 pc at ₹6.50 gave halves of ₹0.59 each against ₹1.17 of GST.
+   - A sweep of 240 cases per module now checks it.
+9. **Returns could exceed the shipment (R3).**
+   - The invoice counts the pieces each RMA takes back, and an RMA above what's left is refused.
+   - The RMA's quantity is fixed once made. Deleting an RMA gives its count back.
+   - Found while fixing this: an admin's RMA for an Outlet-B invoice was stamped Outlet-A, so its credit note never reached the invoice. The RMA's outlet now comes from the invoice.
+10. **"Mark Returned" offered 0 pieces (R4).** The prompt starts blank, and an empty answer is refused. Before, Enter wrote every piece at the vendor off as lost.
+11. **Lot trace had no test (R5).** The chain logic is now `src/utils/lotTrace.ts`, with a recall test from JSL-H23117 to BTH-2026-0001 and INV-2026-0001.
+12. **Duplicate returns example (R6).** `docs/examples/customer_returns.omd` and its test are removed. LANG.md §9 now points at the shipped module.
+
+## Verification
+
+- **Unit tests:** 60 → **95**. The new tests cover:
+  - the double-click
+  - clone and stale-screen payments
+  - the GST sweep
+  - the returns cap
+  - the outlet taken from the invoice
+  - which records reach Tally
+  - CSV formulas
+  - the template columns
+  - ID years
+  - lot trace
+  - keeping data across a version bump
+
+  With main's engine, 14 of the gap tests fail. Undoing each audit engine fix fails its test: the queue, the stored status, the payments guard and the payments in a step.
+- `npx tsc --noEmit` is clean, and `npm run build` passes (chunk-size warning only).
+- `npm run omd -- export` then `check`: 20/20 modules compile.
+- **Browser, these fixes: 12/12.**
+  - an outdated-data notice that keeps records
+  - a clone that starts unpaid
+  - the new year in new IDs
+  - a double-click that dispatches once
+  - a Tally export without the draft
+  - an RMA that takes Outlet-B from the invoice
+  - an RMA cap refusal
+  - a blank Mark Returned prompt
+  - the template columns
+- **Browser, earlier suites:** still pass.
+  - gaps 14/14
+  - login 21/21
+  - flow verification 29/29
+  - supply chain 7/7
+  - efficiency 18/18
+  - notebook 2/2
+  - the Control Tower for all 7 users, with 0 console errors
+
+## Second round: the open items, fixed
+
+1. **Expenses in Tally.** They now export as Journal vouchers: the expense head (for example "Electricity Bill A/c") is debited and "Expenses Payable" credited, with the amount and no stock line.
+2. **Credit-note GST.** A return now splits its GST the way the sale did: CGST + SGST, or IGST, using the invoice's supply type. The credit note reverses the output tax on its own lines.
+3. **Steps from an older screen.** A workflow step now starts from the saved record, not the screen's copy, so it can't put back an old name or note. The vendor stage helper passes its note and channel as values of the step.
+4. **Two tabs.** Saves now queue across all of the browser's tabs using Web Locks. Where those are missing (plain http off localhost), each tab still queues on its own.
+5. **Reset warnings.** These came from a real leak: screens loading together each opened their own connection to the same branch database, and only the last one was tracked. Each branch now opens one at a time. The warnings are gone, both after a reload and after a reset.
+
+Found and fixed while doing these:
+
+- **Junk Tally vouchers.** Tally was offered for every module, so masters and production logs became empty or junk "Stock Journal" vouchers. Only sales, purchase, return and expense registers offer it now.
+- **Wrong Tally company and ledger names.** Exports always named the Apex company, even for the clusters. They now carry the company name from Workspace Settings → Branding. "Fasteners Sales" and "Raw Material Purchases" became the generic "Sales A/c" and "Purchases A/c".
+- **Phone layout.** On a phone the sidebar took about three-quarters of the screen. Below tablet width it is now a drawer opened from the header's menu button. Every main screen fits at 390 px with no sideways scrolling.
+
+Verification for this round:
+
+- **Unit tests:** 95 → **100**. The new tests cover:
+  - every exported voucher balancing, for both companies
+  - the expense journal
+  - credit-note GST
+  - the module kinds that export
+  - a step from an older screen
+  - the vendor stage note
+  - one database connection when screens load together
+  - the double-click, with and without Web Locks
+
+  Undoing each engine change fails its test.
+- **Browser, this round: 7/7.**
+  - no warnings on reset after a reload
+  - two tabs pressing Dispatch together dispatch once
+  - no Tally button on Raw Materials, and the hub says why
+  - expense journals
+  - the Apex and cluster company names
+- **Browser, all earlier suites:** still pass. The audit suite now logs 0 warnings, where it logged 11 before.
+- **Phone, 390 px:** login, Command Center, Control Tower, Sales, Returns, Stock Counts and Logs all fit, and the drawer closes after each pick.
+
+## Still open
+
+- **Never tried against real Tally.** A real Tally import hasn't been tried. In particular, the sign of the stock line and stock items missing from Tally's masters can only be checked against a real company file.
+- **Stock in Tally.** Production isn't sent to Tally as a stock journal. It would need consumption and output lines checked in Tally first.

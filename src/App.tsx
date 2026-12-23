@@ -6,6 +6,7 @@ import {
   Database,
   GitBranch,
   Layers,
+  Menu,
   Moon,
   Settings,
   ShieldAlert,
@@ -30,8 +31,8 @@ import { NavSection, Sidebar } from './components/Sidebar';
 import { SubPagesWorkspace } from './components/SubPagesWorkspace';
 import { VisualDbFlow } from './components/VisualDbFlow';
 import { WorkspaceSettingsModal } from './components/WorkspaceSettingsModal';
-import { branchManager, SaveExecutionResult } from './db/branchManager';
-import { ensureDemoSeeded } from './db/seedData';
+import { branchManager, isSystemTable, SaveExecutionResult } from './db/branchManager';
+import { ensureDemoSeeded, isDemoDataOutdated } from './db/seedData';
 import { RecordData } from './omd/evaluator';
 import { parseOmd } from './omd/parser';
 import {
@@ -75,6 +76,7 @@ export function App() {
   const [isInitializing, setIsInitializing] = useState(true);
   const [loadingScreen, setLoadingScreen] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
+  const [navOpen, setNavOpen] = useState(false); // phones: the sidebar is a drawer
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
   const [branding, setBranding] = useState<CompanyBranding | null>(null);
   const [dashboardLayout, setDashboardLayout] = useState<DashboardLayoutConfig | null>(
@@ -115,6 +117,15 @@ export function App() {
       setIsInitializing(true);
       try {
         await refreshCatalogForUser(currentUser);
+        if (mounted && currentUser && (await isDemoDataOutdated())) {
+          setBanner({
+            title: 'This browser holds demo data from an older version',
+            details: [
+              'Your records are kept. New screens and fields need the new demo data: an admin can load it with Reset Demo Data in the sidebar, which erases every record in this browser.',
+            ],
+            error: true,
+          });
+        }
       } finally {
         if (mounted) setIsInitializing(false);
       }
@@ -364,7 +375,7 @@ export function App() {
     const pk = String(record[config.database.primary_key] ?? '');
     for (const name of transition.requires ?? []) {
       const label = config.schema.find((f) => f.name === name)?.label ?? name;
-      const answer = window.prompt(`${transition.label} ${pk}: ${label}`, String(record[name] ?? ''));
+      const answer = window.prompt(`${transition.label} ${pk}: ${label}`, record[name] ? String(record[name]) : '');
       if (answer === null) return;
       values[name] = answer.trim();
     }
@@ -397,14 +408,29 @@ export function App() {
     const config = parsedActive.config;
     const pkVal = String(record[config.database.primary_key] ?? '');
     if (!pkVal) return;
+    const inr = (n: unknown) => `₹${Number(n ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
     try {
-      const res = await branchManager.markRecordPaid(config, record, currentUser);
-      setBanner({
-        title: `Marked ${pkVal} as Paid`,
-        details: [`Settled at ${String(res.savedRecord.paid_at ?? '')}`],
-      });
+      if (config.sub_schemas.some((t) => t.name === 'payments')) {
+        const due = Number(record.balance_due_inr);
+        const answer = window.prompt(`Payment against ${pkVal} (balance due ${inr(due)}). Amount in ₹:`, String(due));
+        if (answer === null) return;
+        const amount = Number(answer.replace(/[₹,\s]/g, ''));
+        const res = await branchManager.recordPayment(config, record, amount, currentUser);
+        setBanner({
+          title: `Recorded ${inr(amount)} against ${pkVal}`,
+          details: [
+            `${String(res.savedRecord.payment_status)} · balance due ${inr(res.savedRecord.balance_due_inr)}`,
+          ],
+        });
+      } else {
+        const res = await branchManager.markRecordPaid(config, record, currentUser);
+        setBanner({
+          title: `Marked ${pkVal} as Paid`,
+          details: [`Settled at ${String(res.savedRecord.paid_at ?? '')}`],
+        });
+      }
     } catch (err) {
-      showError(`Could not mark ${pkVal} as Paid`, err);
+      showError(`Could not record payment on ${pkVal}`, err);
     }
     setRecords(await branchManager.mountScreenBranch(config, currentUser));
   };
@@ -590,33 +616,53 @@ export function App() {
 
   return (
     <div className="min-h-screen flex bg-slate-50 text-slate-900">
-      <Sidebar
-        currentUser={currentUser}
-        modules={modules}
-        activeSection={activeSection}
-        activeModuleId={activeModule?.id ?? ''}
-        pendingGovernanceCount={pendingGovCount}
-        branding={branding}
-        onSelectSection={(sec, modId) => {
-          if (modId) return openModule(modId);
-          setActiveSection(sec);
-          setBanner(null);
-        }}
-        onOpenNewModule={() => setIsNewModalOpen(true)}
-        onOpenWorkspaceSettings={(modId) =>
-          setSettingsModal({ open: true, tab: 'workspace', moduleId: modId })
-        }
-        onOpenBrandingSettings={() =>
-          setSettingsModal({ open: true, tab: 'branding', moduleId: activeModule?.id })
-        }
-        onResetDemo={handleResetDemo}
-        isResetting={isResetting}
-      />
+      {/* Below md the sidebar slides over the page from the header's menu button. */}
+      <div className={`${navOpen ? 'block' : 'hidden'} fixed inset-y-0 left-0 z-40 md:static md:block md:shrink-0`}>
+        <Sidebar
+          currentUser={currentUser}
+          modules={modules}
+          activeSection={activeSection}
+          activeModuleId={activeModule?.id ?? ''}
+          pendingGovernanceCount={pendingGovCount}
+          branding={branding}
+          onSelectSection={(sec, modId) => {
+            setNavOpen(false);
+            if (modId) return openModule(modId);
+            setActiveSection(sec);
+            setBanner(null);
+          }}
+          onOpenNewModule={() => setIsNewModalOpen(true)}
+          onOpenWorkspaceSettings={(modId) =>
+            setSettingsModal({ open: true, tab: 'workspace', moduleId: modId })
+          }
+          onOpenBrandingSettings={() =>
+            setSettingsModal({ open: true, tab: 'branding', moduleId: activeModule?.id })
+          }
+          onResetDemo={handleResetDemo}
+          isResetting={isResetting}
+        />
+      </div>
+      {navOpen && (
+        <button
+          type="button"
+          aria-label="Close menu"
+          onClick={() => setNavOpen(false)}
+          className="fixed inset-0 z-30 bg-black/40 md:hidden"
+        />
+      )}
 
       <main className="flex-1 min-w-0 flex flex-col">
         {/* Global Top Header */}
-        <header className="bg-white border-b border-slate-200 px-6 py-3 sticky top-0 z-20">
+        <header className="bg-white border-b border-slate-200 px-3 md:px-6 py-3 sticky top-0 z-20">
           <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4">
+            <button
+              type="button"
+              aria-label="Open menu"
+              onClick={() => setNavOpen(true)}
+              className="md:hidden p-2 -ml-1 rounded-lg text-slate-600 hover:bg-slate-100"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
             <QuickJumpBar
               targets={quickJumpTargets}
               onSelectTarget={(target, filterQuery) =>
@@ -784,7 +830,7 @@ export function App() {
             )}
 
             {activeSection === 'logs' && (
-              <DiagnosticHistoryView currentUser={currentUser} />
+              <DiagnosticHistoryView currentUser={currentUser} modules={modules} />
             )}
 
             {activeSection === 'visual_db' && (
@@ -800,6 +846,7 @@ export function App() {
               <ImportExportHub
                 currentUser={currentUser}
                 modules={modules}
+                companyName={branding?.name}
                 onImportComplete={(modId) => {
                   setActiveModuleId(modId);
                 }}
@@ -869,7 +916,7 @@ export function App() {
                               clone[f.name] = rec[f.name];
                             }
                           }
-                          for (const t of config.sub_schemas) clone[t.name] = rec[t.name];
+                          for (const t of config.sub_schemas) if (!isSystemTable(t)) clone[t.name] = rec[t.name];
                           const pay = config.schema.find((f) => f.name === 'payment_status');
                           if (pay) clone.payment_status = pay.default ?? 'Unpaid';
                           if (config.workflow?.initial) {
@@ -889,7 +936,7 @@ export function App() {
                             ? (rec) => void handleMarkRecordPaid(rec)
                             : undefined
                         }
-                        onExport={(fmt) => exportModuleData(config, records, fmt)}
+                        onExport={(fmt) => exportModuleData(config, records, fmt, branding?.name)}
                       />
                     </>
                   )}

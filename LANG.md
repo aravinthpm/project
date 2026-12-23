@@ -29,7 +29,7 @@ You can work on a module in three ways. All three produce the same text and go t
 ```bash
 npm run omd -- check modules/*.omd          # compile; prints file:line:col on errors, exit code 1 on any
 npm run omd -- fmt modules/returns.omd      # print the canonical form (exactly what the GUI would save)
-npm run omd -- export ./modules             # write the 16 demo modules out as .omd files to start from
+npm run omd -- export ./modules             # write the 20 demo modules out as .omd files to start from
 npm run omd -- capture modules/daily_batch_log.omd "CH-01 RM-001 40kg FG-001"   # test a quick-capture line
 ```
 
@@ -148,10 +148,13 @@ The field name is the key stored on the record. Expressions refer to it as `name
 | `options` | – | Choices for `enum`. |
 | `default` | – | Initial value in the form, and the backfill value on a `schema_version` bump. |
 | `min` | – | Lowest allowed number in the form. Also the floor for that field when a transition asks for it (`requires`). |
-| `required` | `false` | The form refuses to save without it. |
+| `required` | `false` | The form **and the engine** refuse to save without it (records from the tower, imports and code are checked too). A field hidden by `visible_when` is not required. |
+| `readonly` | `false` | Set by the system, never typed: an `auto_fill` from its link when the link is picked (snapshotted, so a later change to the master doesn't rewrite old records), a trigger, or `default`. The form shows it, the engine ignores typed values. Examples: the GST rate on an invoice, the book qty on a stock count. |
+| `posted_only` | `false` | Typed once when the record is created (opening balance); after that only triggers change it. The form locks it on edit and the engine refuses a typed change. Use it for stock on hand. |
+| `pattern` | – | A regular expression a typed value must match, e.g. a GSTIN `"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$"`. Put an example in `placeholder`: it is shown in the error. |
 | `placeholder` | – | Hint text. |
 | `formula` | – | For `computed_*` types: an [expression](#5-expressions) recomputed on every save. |
-| `compute_when` | – | Recompute only while this is true; otherwise the last value is kept. |
+| `compute_when` | – | Compute only while this is true; otherwise the field is **empty**. E.g. CGST only for an intra-state sale, scrap % only once output is known. |
 | `precision` | `2` | Decimal places for computed values (`computed_int` always uses 0). |
 | `alert_if` | – | Highlights the value in red. Either a shorthand that compares the field itself (`"> 5.0"`, `"< 1000"`) or a full expression (`"available_stock_kg <= reorder_level_kg"`). |
 | `visible_to` | everyone | Roles that see the field in forms and tables (use it to hide costs from the floor). |
@@ -193,7 +196,9 @@ A line table stored inside the record as an array, such as the several raw mater
 ```
 
 - A line formula sees its own row's columns. The parent record rolls lines up with `SUM(materials.qty_kg)`, `AVG(materials.rate_inr)` and `COUNT(materials)`.
-- A table named `materials` gets extra checks: at least one line, every line has a SKU and more than 0 kg, and no SKU twice. It also keeps a readable `material_sku` summary such as `RM-001 + RM-002`.
+- A table named `materials` gets extra checks: at least one line, every line has a SKU and more than 0 kg, and no SKU twice from the same lot (`lot_po_id`): the same material from two coils is two lines. It also keeps a readable `material_sku` summary such as `RM-001 + RM-002`.
+- A table whose columns are all `show_in_form: false` is filled by the system, like the `payments` table that **Record Payment** appends to. The form has no starter row for it and shows it as read-only history when editing. The engine keeps it too: a new record (or a copy) starts with none, and an edit from an older screen can't drop a line.
+- A `readonly` column is filled from its line link on every save (the heat no. of the lot picked on that line).
 
 ### `@correlations` → `link "local_field" { … }`
 
@@ -205,7 +210,7 @@ This turns a field into a lookup on another module.
 | `key_field` | yes | The column in the target that the local value matches. |
 | `display_field` | yes | What the dropdown shows. |
 | `subtext_field` | | Second line in the dropdown (e.g. stock on hand). |
-| `filter` | | Expression run **against each target row** to limit the choices, e.g. `"status == 'Operational'"`. |
+| `filter` | | Expression run **against each target row** to limit the choices, e.g. `"status == 'Operational'"`. Bare names are the target row; `this.<col>` is the record being edited (for a line-table column, the line over its record). Lots of the line's own material: `"po_status == 'Received' && material_sku == this.material_sku"`. Picking a new value in a line clears the columns whose link filters on it. |
 | `auto_fill { local: "remote" }` | | Copies target columns into empty local fields. This happens in the form on select **and again in the engine on save**, so records made from the Control Tower or the notebook get the values too. The list form `auto_fill: ["local <- remote"]` also works. |
 
 For a line-table column, name the link `"table.column"`, e.g. `link "materials.material_sku"`. Inside `@constraints`, a link is reachable as `lookup.<local_field>.<remote column>`.
@@ -251,20 +256,24 @@ A rule scoped to a transition sees the record as it will be after the transition
 @workflow {
   state_field: "status"          # default "status"
   initial: "Running"             # every new record starts here, whatever the form sent
-  lock_editing_in: ["Completed"] # with @governance, edits here become change requests
+  lock_editing_in: ["Completed"] # closed: with @governance, edits become change requests
+  editable_when_locked: ["payments", "mtc_no"]   # what a closed record still takes
   transition "complete_batch" {
     from: ["Running"]            # a string or an array
     to: "Completed"
     label: "Complete & Stock FG" # button text
     allowed_roles: ["admin", "owner", "floor_supervisor"]   # default ["owner","admin"]
-    requires: ["good_output_pcs"]  # numbers asked for at this moment, each >= the field's min
+    requires: ["good_output_pcs"]  # asked for at this moment: numbers >= the field's min, text non-blank
+    not_by_creator: true         # maker-checker: whoever created the record can't run this
   }
 }
 ```
 
 The state field changes **only through transitions**. The engine refuses a plain edit that changes it, and the form shows status buttons greyed out. That is what makes the stock triggers trustworthy: a PO cannot become *Received* without being received. Bulk spreadsheet import is the one exception, because migrating history needs it.
 
-- `requires` fields are output values that don't exist yet (good pieces, received kg). They are cleared on create and asked for when the button is pressed.
+- `requires` fields are output values that don't exist yet (good pieces, received and accepted kg, the coil's heat no.). They are cleared on create and asked for when the button is pressed. A text field must be non-blank; a number must be at least its `min`.
+- `lock_editing_in` is **enforced by the engine**. In a locked state only the fields in `editable_when_locked` can change, and a line table listed there only takes new lines (payments against an invoice, never edits to old ones). With `@governance`, other edits become change requests; without it they are refused. The table shows **Edit notes** for such records and the form opens with only those fields live.
+- `not_by_creator` puts a second person on a transition, e.g. approving a stock write-off.
 - When a transition has `requires`, `before_save` rules are re-run on the new values. This is how `auto_qc_hold` turns *Complete* into *QC_Hold* when scrap is too high. A rule is skipped if the record is already in that rule's target state, which is why a QC accept is not sent straight back to hold.
 - The record keeps a list of the state-change triggers it has fired (`_posted_triggers`). The engine uses it to correct stock when a posted quantity is later changed (see `@automation`).
 
@@ -276,7 +285,7 @@ The state field changes **only through transitions**. The engine refuses a plain
 | `require_reason` | `true` | The requester must give a reason. |
 | `approver_roles` | `["admin","owner"]` | Who approves in **Change Approvals**. |
 
-In a module with `@governance`, an edit to a record in a `lock_editing_in` state becomes a change request instead of a direct edit. Without `@governance` the lock is advisory: the form still saves, so payments (Mark Paid) on a received PO keep working. If an approved change moves a quantity that a trigger already posted (for example a recounted batch output), the engine posts the difference to stock.
+In a module with `@governance`, an edit to a record in a `lock_editing_in` state becomes a change request instead of a direct edit. The approver must hold one of `approver_roles` and **must not be the person who raised it**. If an approved change moves a quantity that a trigger already posted (for example a recounted batch output), the engine posts the difference to stock.
 
 ### `@sla_timers` → `timer "name" { … }`
 
@@ -304,10 +313,13 @@ trigger "deduct_raw_material" {
 }
 ```
 
-- `decrement` stops at 0. If the stock must never be oversold, put a constraint in front of the trigger.
-- After a trigger writes a target row, that module's own `before_save` rules run, so stock status flips to *Low_Stock* by itself.
+- **Nothing goes below zero.** Before a save writes anything, the engine adds up every `increment`/`decrement` it would post per target row; if any row would end below 0 the save is refused (`Not enough on RM-003: … Nothing was saved.`). This covers creates, transitions, edits, deletes and approvals. A constraint in front of the trigger still gives a friendlier message.
+- `by_value` can read the row being changed as `target.<column>`, as it is before this posting. A moving-average cost on receipt (declare it before the restock trigger):
+  `by_value: "(target.available_stock_kg * target.cost_per_kg_inr + this.accepted_qty_kg * this.po_rate_inr) / (target.available_stock_kg + this.accepted_qty_kg)"` with `action: "set"`.
+- After a trigger writes a target row, that module's own formulas and `before_save` rules run, so stock value and stock status follow by themselves.
 - With tenancy, a trigger only touches target rows in the source record's tenant, or rows with no tenant.
-- **Quantity corrections:** a `state_changed` trigger with `increment` or `decrement`, no `for_each`, and `by_value: "this.<field>"` is re-posted by **difference** when that field later changes through an edit or an approved change request. Example: correcting a dispatched order from 20 to 15 pcs puts 5 back in stock.
+- A trigger may target its own module (`match_key: "work_id == this.prev_work_id"`), e.g. counting pieces forwarded from one vendor leg to the next.
+- **Postings are remembered** per record (`_posted_triggers`), and each trigger posts once per record. Later corrections use that list: an edit or approved change posts the **difference** of a posted quantity (correcting a dispatched order from 20 to 15 pcs puts 5 back), a changed line table is taken back and re-posted line by line, the field a posting matched on (`this.x` in `match_key`) is frozen, and a delete reverses every posting.
 
 **Rules** set a field on the record itself before it is saved.
 
@@ -333,6 +345,8 @@ rule "auto_qc_hold" {
 ```
 
 `aggregate` must be exactly `SUM(field)`, `AVG(field)` or `COUNT(field)`; anything else shows 0. `COUNT` counts non-empty values.
+
+`tally_xml` makes vouchers only for registers that keep them: a store named like `…purchase…` (Purchase), `…order…` or a `…sales…` branch (Sales), `returns` (Credit Note) and `expenses` (Journal). Masters and production logs don't offer it.
 
 ### `@sub_pages`
 
@@ -373,7 +387,8 @@ Values are numbers, `'text'` or `"text"`, `true` and `false`. There is **no `nul
 | Name | Means |
 |---|---|
 | `qty_kg` | Field of the record being evaluated (for a link `filter`, the *target* row). |
-| `this.qty_kg` | The source record. Same as the bare name except in `match_key`, where bare names are the target row and `this.` is the record firing the trigger. |
+| `this.qty_kg` | The source record. Same as the bare name except in `match_key` and link `filter`, where bare names are the target row and `this.` is the record firing the trigger (or being edited). |
+| `target.cost_per_kg_inr` | In a trigger's `by_value`: the row being changed, before the change. |
 | `user.role`, `user.id`, `user.name`, `user.outletId`, `user.companyId` | The signed-in user. |
 | `lookup.<link>.<column>` | A column of the row a link points at (constraints only). |
 | `SUM(t.col)`, `AVG(t.col)`, `COUNT(t)` | Roll-ups over a line table (formulas and conditions). |
@@ -388,7 +403,8 @@ Expressions are built not to crash on half-filled forms:
 | `null` compared with `>`, `<`, `>=` or `<=` | `false` |
 | `null` in `+ - * /` | `null` |
 | Division by zero | `null` |
-| A computed field whose formula gives `null` | stays empty |
+| A computed field whose formula gives `null`, or whose `compute_when` is false | empty |
+| A result that rounds to `-0` | `0` (no "₹-0.00") |
 | An expression that fails to parse | evaluates to `null`, which counts as false |
 
 The last row means a typo in a constraint makes it **never fire**. Test rules with a record that should break them (see the tests in `src/omd/__tests__/`).
@@ -410,10 +426,12 @@ row_scope: "created_by == user.id"
 
 Knowing the order explains most "why didn't my rule fire" questions.
 
+Saves run one at a time across all of the browser's tabs (create, edit, transition, payment, delete, approval, import). A second click waits for the first, then sees what the first wrote.
+
 **Create**
 
 1. Check `can_create`.
-2. Normalise material lines.
+2. Normalise material lines; fill field `default`s (not the tenant field); clear `readonly` fields and system tables (a copy of a paid invoice starts with no payments).
 3. Apply `auto_fill`.
 4. Compute formulas.
 5. Assign the ID.
@@ -421,34 +439,38 @@ Knowing the order explains most "why didn't my rule fire" questions.
 7. Stamp the tenant and the creator.
 8. Run `before_save` rules.
 9. Stamp timestamps and recompute.
-10. Check unique keys, material lines and tenant references.
+10. Check unique keys, material lines, tenant references, `required` and `pattern`.
 11. Check constraints (`create`).
 12. Start SLA clocks.
-13. Record which `record_created` triggers match in `_posted_triggers`, **write**, then run them.
+13. Record which `record_created` triggers match in `_posted_triggers`, check nothing would go below zero, **write**, then run them.
 
 **Edit**
 
 1. Check `can_edit` and the tenant wall.
 2. Refuse any change to the state field.
-3. Apply `auto_fill`, compute, run rules, stamp, recompute.
-4. Check constraints (`update`).
-5. Refuse a change to any field a posted trigger matched on (`this.x` in its `match_key`), e.g. the machine of a running batch.
-6. Archive a static-field snapshot.
-7. **Write**, then re-post for triggers already fired: the difference for a single quantity, or old lines out and new lines in for a `for_each` table.
+3. Put back `readonly` fields (re-fill them if their link was re-picked) and every stored line of a system table (only new lines at its end are taken); refuse changes a locked state doesn't allow; refuse typed changes to `posted_only` fields.
+4. Apply `auto_fill`, compute, run rules, stamp, recompute.
+5. Check `required`, `pattern` and constraints (`update`).
+6. Refuse a change to any field a posted trigger matched on (`this.x` in its `match_key`), e.g. the machine of a running batch.
+7. Plan the re-postings (the difference for a single quantity; old lines out and new lines in for a `for_each` table) and check nothing would go below zero.
+8. Archive a static-field snapshot, **write**, then post.
 
 **Transition**
 
-1. Check that `from` matches and the role is allowed.
-2. Take the `requires` values, then recompute and re-run rules.
-3. Check constraints (the transition's name).
-4. Stamp times.
-5. **Write**, log the asset event, then run the `state_changed` triggers whose `when` matches and that have **not posted for this record before** (a posting happens once per record).
+1. Start from the stored record, not the screen's copy, so an older screen can't put back old values and a double-click finds the step already done. Values the caller passes for fields outside `requires` (a vendor stage's note and channel) are applied on top.
+2. Check that `from` matches, the role is allowed and, with `not_by_creator`, that the user didn't create the record.
+3. Take the `requires` values, then recompute and re-run rules.
+4. Check constraints (the transition's name).
+5. Stamp times: a field named `<state>_at` gets the time and `<state>_by` the user's name on entering that state (`received_at`, `invoiced_at`, `approved_by`…).
+6. Pick the `state_changed` triggers whose `when` matches and that have **not posted for this record before** (a posting happens once per record), check nothing would go below zero, **write**, log the asset event, then post.
 
 **Delete** (needs `can_delete`)
 
-1. Run every posted increment/decrement in reverse.
+1. Plan every posted increment/decrement in reverse, and refuse if that would take anything below zero (a completed batch whose pieces were sold can't be deleted).
 2. A `set` hold made at creation (machine Busy) is lifted by running the module's own `state_changed` `set` trigger on the same target field, if it hasn't run yet.
-3. Delete the record.
+3. Delete the record, then post the reversals.
+
+**Bulk import (Excel)** is history: rows keep their states, post nothing (`_posted_triggers: []`), fill blanks from `auto_fill`, never overwrite an existing key, and pass `required`, `pattern` and `create` constraints. Because it skips the workflow and postings, importing into a module with a `@workflow` or triggers needs an admin.
 
 **Approve a change request**
 
@@ -459,9 +481,10 @@ Some behaviour is switched on by **store name** or **field name**:
 | When | The engine |
 |---|---|
 | Store name contains `batch` | stamps `started_at` on create; stamps `completed_at` and `run_hours` (hours since start) on completion; logs asset history |
-| Store name contains `purchase` | stamps `received_at` when a transition goes to `Received` |
+| Any transition into state `X` | stamps a field named `x_at` (time) and `x_by` (user name) if the module has them |
 | Store name contains `machines` | keeps `in_operation_since`, `down_since` and `last_maintenance_at` in step with the status |
 | Any record with `payment_status` | stamps `paid_at` when it becomes `Paid` and clears it on `Unpaid` |
+| A `payments` line table plus a `balance_due_inr` field | **Record Payment** appends a line (amount, mode, reference, who) and refuses more than the balance; **Mark Paid** pays the whole balance. Keep `amount_paid_inr: SUM(payments.amount_inr)`, `balance_due_inr` and `payment_status` (set by rules) in `.omd` |
 | Line table named `materials` | runs the line checks from [`@sub_schema`](#sub_schema--table-name--) |
 
 ---
@@ -491,7 +514,7 @@ Bharat Auto 1500pcs @8 Bulk_Order
 Electricity_Bill ₹6400 Shed power bill
 ```
 
-The notebook checks **every line before saving any of them**. If one line names an unknown machine, a machine that is not ready, a machine used twice, or a material that does not exist, nothing is logged and the error names the line: `Nothing logged. Line 2: TR-04 is Busy, not ready`.
+The notebook checks **every line before saving any of them**. If one line names an unknown machine, a machine that is not ready, a machine used twice, or a material that does not exist, or the lines together need more of a material than is in stock, nothing is logged and the error names the line: `Nothing logged. Line 2: TR-04 is Busy, not ready`. Lines don't carry a coil lot; add it on the batch before completing it.
 
 Test a line without touching data:
 
@@ -519,9 +542,13 @@ Anything the GUI cannot express yet (constraint `on`, `@sla_timers`, `row_scope`
 
 ## 9. Worked example: customer returns
 
-This module is not in the demo. It shows most of the language working together: the returned qty may not exceed what was shipped, the FG code is pulled from the invoice, only inspected-good pieces go back into stock, and a high reject rate turns red.
+This is a trimmed copy of the demo's **Customer Returns (RMA)** module (`CUSTOMER_RETURNS_OMD` in `src/db/seedData.ts`). It shows most of the language working together: the returned qty may not exceed what was shipped, the FG code is pulled from the invoice, only inspected-good pieces go back into stock, and a high reject rate turns red.
 
-[`docs/examples/customer_returns.omd`](docs/examples/customer_returns.omd)
+The shipped module adds three things:
+
+- **A credit note.** A second trigger on inspection increments the invoice's `credited_inr`, which lowers its balance due. Its GST is split like the sale's (CGST + SGST or IGST from the invoice's `supply_type`), so Tally reverses the output tax on its own lines.
+- **A cap across RMAs.** A `record_created` trigger counts each RMA into the invoice's `returned_pcs`, and a `create` constraint refuses more than `qty_pcs - returned_pcs`. The RMA is locked from creation (only `reason` stays editable), so the count can't drift; a wrong RMA is deleted, which takes its count back.
+- **The outlet from the invoice.** `outlet_id` is `readonly` and filled by `auto_fill`, so the count and the credit reach the right invoice whoever raises the RMA.
 
 ```omd
 @database {
@@ -585,10 +612,11 @@ This module is not in the demo. It shows most of the language working together: 
 }
 ```
 
-The file linked above also has `@meta`, `@tenancy`, `@access` and `@views`. Check it, then paste it into **Create New `.omd` Module**:
+The shipped module also has `@meta`, `@tenancy`, `@access` and `@views`. Write the demo modules out and check it:
 
 ```bash
-npm run omd -- check docs/examples/customer_returns.omd
+npm run omd -- export ./modules
+npm run omd -- check modules/customer_returns.omd
 ```
 
 ---
@@ -596,9 +624,11 @@ npm run omd -- check docs/examples/customer_returns.omd
 ## 10. Checklist before you save a module
 
 1. `npm run omd -- check` passes, and `fmt` still shows every property you wrote (typos are dropped silently).
-2. Every stock move is a **trigger on a transition**. A plain edit can never move a status, so it can never move stock.
-3. Every trigger that removes stock has a **constraint in front of it**, scoped with `on:` to the moment the stock actually leaves.
-4. Constraints that only make sense once (machine free, stock available at issue) use `on: ["create"]`. Otherwise they will block later edits and payments.
-5. Output quantities (pieces made, kg received) are `requires` on the transition, not form fields filled in up front.
-6. Costs and prices have `visible_to: ["admin","owner"]`. Master data has `tier: "static"`.
-7. If you added fields to a live module, raise `schema_version`.
+2. Every stock move is a **trigger** (`record_created` for issues, otherwise on a transition). A plain edit can never move a status, so it can never move stock.
+3. Stock on hand is `posted_only`, and system-filled values (book qty, tax rate copied from a master) are `readonly`.
+4. A trigger that removes stock is protected by the engine's below-zero check; add a **constraint in front of it** too when the user needs a clearer message, scoped with `on:` to the moment the stock actually leaves.
+5. Constraints that only make sense once (machine free, stock available at issue) use `on: ["create"]`. Otherwise they will block later edits and payments.
+6. Output quantities (pieces made, kg received and accepted, heat no.) are `requires` on the transition, not form fields filled in up front.
+7. A closed state lists what it still takes in `editable_when_locked` (payments, notes), and approvals of write-offs use `not_by_creator`.
+8. Costs and prices have `visible_to: ["admin","owner"]`. Master data has `tier: "static"`.
+9. If you added fields to a live module, raise `schema_version`.

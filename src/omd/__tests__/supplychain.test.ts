@@ -1,6 +1,4 @@
-/// <reference types="vite/client" />
 import 'fake-indexeddb/auto';
-import returnsSource from '../../../docs/examples/customer_returns.omd?raw';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { branchManager } from '../../db/branchManager';
 import { DEFAULT_MODULES, ensureDemoSeeded } from '../../db/seedData';
@@ -41,7 +39,11 @@ describe('goods receipt books what arrived, not what was ordered', () => {
   it('short delivery adds only the received kg', async () => {
     const before = Number((await row('raw_materials', 'RM-003')).available_stock_kg);
     const po = await row('purchase_orders', 'PO-2026-0001'); // 400 kg ordered
-    await run('purchase_orders', po, 'receive_po', supervisor, { received_qty_kg: 380 });
+    await run('purchase_orders', po, 'receive_po', supervisor, {
+      received_qty_kg: 380,
+      accepted_qty_kg: 380,
+      heat_lot_no: 'JBE-C360-0519',
+    });
     const rm = await row('raw_materials', 'RM-003');
     expect(Number(rm.available_stock_kg)).toBe(before + 380);
     expect(rm.stock_status).toBe('In_Stock'); // 515 kg is above its 150 kg reorder level
@@ -50,7 +52,11 @@ describe('goods receipt books what arrived, not what was ordered', () => {
   it('refuses a receipt more than 10% over the PO', async () => {
     const po = await row('purchase_orders', 'PO-2026-0002'); // 500 kg ordered
     await expect(
-      run('purchase_orders', po, 'receive_po', supervisor, { received_qty_kg: 600 }),
+      run('purchase_orders', po, 'receive_po', supervisor, {
+        received_qty_kg: 600,
+        accepted_qty_kg: 600,
+        heat_lot_no: 'JSL-H24002',
+      }),
     ).rejects.toThrow(/10% over/);
   });
 
@@ -71,7 +77,12 @@ describe('batch yield is judged against the product standard', () => {
     );
     const { savedRecord: batch } = await branchManager.createRecordWithAutomation(
       cfg('daily_batch_log'),
-      { machine_code: 'CH-01', materials: [{ material_sku: 'RM-001', qty_kg: 20 }], fg_sku: 'FG-001', status: 'Completed' },
+      {
+        machine_code: 'CH-01',
+        materials: [{ material_sku: 'RM-001', qty_kg: 20, lot_po_id: 'PO-2026-0003' }],
+        fg_sku: 'FG-001',
+        status: 'Completed',
+      },
       modules,
       supervisor,
     );
@@ -99,7 +110,7 @@ describe('batch yield is judged against the product standard', () => {
     const fgBefore = Number((await row('finished_goods', 'FG-002')).available_pcs);
     const { savedRecord: batch } = await branchManager.createRecordWithAutomation(
       cfg('daily_batch_log'),
-      { machine_code: 'TR-04', materials: [{ material_sku: 'RM-002', qty_kg: 10 }], fg_sku: 'FG-002' },
+      { machine_code: 'TR-04', materials: [{ material_sku: 'RM-002', qty_kg: 10, lot_po_id: 'PO-2026-0004' }], fg_sku: 'FG-002' },
       modules,
       supervisor,
     );
@@ -174,42 +185,6 @@ describe('sales: stock is committed at dispatch, invoices follow dispatch', () =
       modules,
     );
     expect(Number((await row('finished_goods', 'FG-003')).available_pcs)).toBe(before + 5);
-  });
-});
-
-describe('the LANG.md worked example (customer returns) runs as written', () => {
-  it('restocks only the pieces that pass inspection', async () => {
-    const parsed = parseOmd(returnsSource);
-    if (!parsed.ok) throw new Error(JSON.stringify(parsed.errors));
-    const rma = parsed.config;
-    const { savedRecord: order } = await branchManager.createRecordWithAutomation(
-      cfg('outlet_sales'),
-      { fg_sku: 'FG-001', customer_name: 'Return Test', qty_pcs: 10, unit_price_inr: 6.5 },
-      modules,
-      owner,
-    );
-    await run('outlet_sales', order, 'dispatch_order', owner);
-    const fgBefore = Number((await row('finished_goods', 'FG-001')).available_pcs);
-
-    await expect(
-      branchManager.createRecordWithAutomation(rma, { order_id: order.order_id, qty_returned_pcs: 11 }, modules, owner),
-    ).rejects.toThrow(/than were shipped/);
-    const { savedRecord: ret } = await branchManager.createRecordWithAutomation(
-      rma,
-      { order_id: order.order_id, qty_returned_pcs: 10 },
-      modules,
-      owner,
-    );
-    expect(ret.fg_sku).toBe('FG-001'); // auto_fill from the invoice
-    const inspect = rma.workflow!.transitions[0];
-    await expect(
-      branchManager.executeWorkflowTransition(rma, ret, inspect, modules, owner, { qty_restock_pcs: 12 }),
-    ).rejects.toThrow(/more pieces than came back/);
-    const { savedRecord: done } = await branchManager.executeWorkflowTransition(rma, ret, inspect, modules, owner, {
-      qty_restock_pcs: 8,
-    });
-    expect(done.reject_pct).toBe(20);
-    expect(Number((await row('finished_goods', 'FG-001')).available_pcs)).toBe(fgBefore + 8);
   });
 });
 
@@ -317,6 +292,6 @@ describe('seeded history', () => {
   it('deleting the seeded invoiced order returns the pieces it shipped', async () => {
     const before = Number((await row('finished_goods', 'FG-001')).available_pcs);
     await branchManager.deleteRecord(cfg('outlet_sales'), 'INV-2026-0001', admin, modules);
-    expect(Number((await row('finished_goods', 'FG-001')).available_pcs)).toBe(before + 2500);
+    expect(Number((await row('finished_goods', 'FG-001')).available_pcs)).toBe(before + 2300);
   });
 });

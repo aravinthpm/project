@@ -25,8 +25,8 @@ import { parseOmd } from '../parser';
 import { serializeOmd } from '../serializer';
 
 describe('.omd v4 14-block parser & serializer (Apex + ni-msme Clusters)', () => {
-  it('parses all 16 seeded operational modules across both companies cleanly', () => {
-    expect(DEFAULT_MODULES).toHaveLength(16);
+  it('parses all 20 seeded operational modules across both companies cleanly', () => {
+    expect(DEFAULT_MODULES).toHaveLength(20);
     for (const mod of DEFAULT_MODULES) {
       const parsed = parseOmd(mod.source);
       expect(parsed.ok, `Failed parsing ${mod.filename}`).toBe(true);
@@ -195,10 +195,15 @@ describe('.omd evaluator, sub_schema, constraints, masking, SLA & Tally XML', ()
         customer_name: 'Bharat Auto',
         qty_pcs: 100,
         unit_price_inr: 6.5,
+        gst_rate_pct: 18,
+        supply_type: 'Intra_State',
       },
       parsed.config.sub_schemas,
     );
-    expect(row.order_total_inr).toBe(650);
+    expect(row.taxable_value_inr).toBe(650);
+    expect(row.cgst_inr).toBe(58.5);
+    expect(row.igst_inr).toBeNull();
+    expect(row.order_total_inr).toBe(767);
 
     const subSchemaSample = `
 @database { branch: "b" store: "s" primary_key: "id" }

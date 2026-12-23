@@ -170,3 +170,5 @@
 .dark :is(.bg-emerald-700, .hover\:bg-emerald-700:hover) { background-color: oklch(50.8% 0.118 165.612); }
 .dark :is(.bg-amber-700, .hover\:bg-amber-700:hover) { background-color: oklch(55.5% 0.163 48.998); }
 .dark :is(.bg-sky-700, .hover\:bg-sky-700:hover) { background-color: oklch(50% 0.134 242.749); }
+/* The pinned actions cell (bg-white) takes its row's hover tint in dark mode too. */
+.dark tr.group:hover > .group-hover\:bg-slate-50 { background-color: var(--color-slate-50); }

@@ -91,6 +91,12 @@ export interface FieldSchema {
   visible_when?: string;
   mask_unless?: string[];
   suggest_from_history?: boolean;
+  /** Set by the system (auto_fill, formulas, triggers); typed values are ignored. */
+  readonly?: boolean;
+  /** Typed when the record is created (opening balance); afterwards only triggers change it. */
+  posted_only?: boolean;
+  /** A regular expression a typed value must match (e.g. a GSTIN). */
+  pattern?: string;
   show_in_form: boolean;
   show_in_table: boolean;
 }
@@ -128,12 +134,16 @@ export interface WorkflowTransition {
   label: string;
   allowed_roles: string[];
   requires?: string[];
+  /** The person who created the record cannot run this transition (maker-checker). */
+  not_by_creator?: boolean;
 }
 
 export interface WorkflowConfig {
   state_field: string;
   initial?: string;
   lock_editing_in: string[];
+  /** Fields (and line tables, append-only) that stay editable in a locked state. */
+  editable_when_locked?: string[];
   transitions: WorkflowTransition[];
 }
 

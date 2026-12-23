@@ -711,6 +711,7 @@ class OmdParser {
     let state_field = 'status';
     let initial: string | undefined;
     let lock_editing_in: string[] = [];
+    let editable_when_locked: string[] | undefined;
     const transitions: WorkflowTransition[] = [];
 
     while (!this.isAtEnd() && this.peek().type !== 'RBRACE') {
@@ -748,7 +749,8 @@ class OmdParser {
           continue;
         }
         const requires = this.asStringArray(props.requires?.value);
-        transitions.push({ name: nameTok.value, from, to, label, allowed_roles, requires });
+        const not_by_creator = props.not_by_creator?.value === true || undefined;
+        transitions.push({ name: nameTok.value, from, to, label, allowed_roles, requires, not_by_creator });
       } else {
         this.advance();
         if (!this.expect('COLON', `Expected ":" after property "${tok.value}"`)) {
@@ -761,6 +763,8 @@ class OmdParser {
           initial = this.asString(val);
         } else if (tok.value === 'lock_editing_in') {
           lock_editing_in = this.asStringArray(val) ?? [];
+        } else if (tok.value === 'editable_when_locked') {
+          editable_when_locked = this.asStringArray(val);
         }
       }
     }
@@ -770,7 +774,7 @@ class OmdParser {
       this.error(blockTok, '@workflow block must define state_field or transitions');
       return undefined;
     }
-    return { state_field, initial, lock_editing_in, transitions };
+    return { state_field, initial, lock_editing_in, editable_when_locked, transitions };
   }
 
   private parseSlaTimersBlock(out: SlaTimerConfig[]): void {
@@ -1108,6 +1112,9 @@ class OmdParser {
         typeof props.suggest_from_history?.value === 'boolean'
           ? props.suggest_from_history.value
           : false,
+      readonly: props.readonly?.value === true || undefined,
+      posted_only: props.posted_only?.value === true || undefined,
+      pattern: this.asString(props.pattern?.value),
       show_in_form:
         typeof props.show_in_form?.value === 'boolean' ? props.show_in_form.value : true,
       show_in_table:
