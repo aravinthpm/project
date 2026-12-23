@@ -213,6 +213,8 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
   const [showNewHopForm, setShowNewHopForm] = useState(false);
   const [newHopBatch, setNewHopBatch] = useState('');
   const [newHopFrom, setNewHopFrom] = useState('Bay A Forming');
+  // '' = from the plant; otherwise the open leg (vendor) the pieces go on from.
+  const [newHopFromLeg, setNewHopFromLeg] = useState('');
   const [newHopVendor, setNewHopVendor] = useState('');
   const [newHopStep, setNewHopStep] = useState('Zinc_Coating');
   const [newHopQty, setNewHopQty] = useState('1000');
@@ -223,8 +225,12 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
   const [tapMachine, setTapMachine] = useState<string>('');
   // Selected material SKU -> kg for the batch being started.
   const [tapLines, setTapLines] = useState<Record<string, number>>({});
+  // Coil lot (received PO) each tapped material is drawn from; needed before the batch completes.
+  const [tapLots, setTapLots] = useState<Record<string, string>>({});
   const [outputDraft, setOutputDraft] = useState<Record<string, string>>({});
   const [receiveDraft, setReceiveDraft] = useState<Record<string, string>>({});
+  const [acceptDraft, setAcceptDraft] = useState<Record<string, string>>({});
+  const [heatDraft, setHeatDraft] = useState<Record<string, string>>({});
   const [tapFg, setTapFg] = useState<string>('');
   const [tapArtisan, setTapArtisan] = useState<string>('');
 
@@ -365,6 +371,10 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
     () => filterTenant(dataByRole.raw),
     [dataByRole.raw, filterTenant],
   );
+  const owed = (r: RecordData) =>
+    r.balance_due_inr !== undefined && r.balance_due_inr !== null
+      ? Number(r.balance_due_inr) > 0
+      : r.payment_status !== 'Paid';
   const purchaseOrders = useMemo(
     () => filterTenant(dataByRole.pos),
     [dataByRole.pos, filterTenant],
@@ -385,6 +395,42 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
     () => filterTenant(dataByRole.expenses),
     [dataByRole.expenses, filterTenant],
   );
+  const incomingPos = purchaseOrders.filter((po) => po.po_status !== 'Received');
+  const money = (n: number) =>
+    `₹${n.toLocaleString('en-IN', { minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2 })}`;
+  // Money still owed either way: customer balances, supplier bills (received POs) and expenses.
+  const pendingPayments = [
+    // A receivable starts at dispatch; a draft order is not owed yet.
+    ...salesOrders.filter((r) => r.status !== 'Draft' && owed(r)).map((r) => ({
+      id: String(r.order_id),
+      party: String(r.customer_name ?? ''),
+      due: Number(r.balance_due_inr ?? r.order_total_inr ?? 0),
+      paid: Number(r.amount_paid_inr ?? 0),
+      incoming: true,
+      cfg: salesRef.cfg,
+      rec: r,
+    })),
+    ...purchaseOrders
+      .filter((r) => r.po_status === 'Received' && owed(r))
+      .map((r) => ({
+        id: String(r.po_id),
+        party: String(r.supplier_name ?? ''),
+        due: Number(r.balance_due_inr ?? 0),
+        paid: Number(r.amount_paid_inr ?? 0),
+        incoming: false,
+        cfg: poRef.cfg,
+        rec: r,
+      })),
+    ...expenses.filter(owed).map((r) => ({
+      id: String(r.expense_id),
+      party: `${String(r.category ?? '').replace(/_/g, ' ')}: ${String(r.description ?? '')}`,
+      due: Number(r.balance_due_inr ?? r.amount_inr ?? 0),
+      paid: Number(r.amount_paid_inr ?? 0),
+      incoming: false,
+      cfg: expRef.cfg,
+      rec: r,
+    })),
+  ];
   const vendors = dataByRole.vendors;
   const vendorWorks = useMemo(
     () => filterTenant(dataByRole.vendorWorks),
@@ -447,7 +493,10 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
   const tapMaterials = Object.entries(tapLines).map(([material_sku, qty_kg]) => ({
     material_sku,
     qty_kg,
+    ...(tapLots[material_sku] ? { lot_po_id: tapLots[material_sku] } : {}),
   }));
+  const lotsOf = (sku: string) =>
+    purchaseOrders.filter((po) => po.po_status === 'Received' && String(po.material_sku) === sku);
   const toggleMaterial = (sku: string) =>
     setTapLines((prev) => {
       const next = { ...prev };
@@ -504,6 +553,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
         currentUser,
       );
       setTapLines({});
+      setTapLots({});
     }, `Started batch on ${tapMachine} using ${describeMaterials(draft)}`);
   };
 
@@ -852,20 +902,27 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
               );
             })}
 
-            {purchaseOrders.length > 0 && (
+            {incomingPos.length > 0 && (
               <div className="pt-2 border-t border-slate-200 space-y-2">
                 <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1">
                   <Truck className="w-3.5 h-3.5 text-indigo-500" />
-                  Incoming POs ({purchaseOrders.length})
+                  Incoming POs ({incomingPos.length})
                 </div>
-                {purchaseOrders.map((po) => {
+                {incomingPos.map((po) => {
                   const isDelayed = po.po_status === 'Delayed';
                   const isReceived = po.po_status === 'Received';
-                  const isUnpaid = po.payment_status !== 'Paid';
                   const receiveTr = isClusters ? 'receive_cl_po' : 'receive_po';
                   const poId = String(po.po_id);
-                  // Book what was weighed in at the gate, not what was ordered.
+                  // Book what was weighed in at the gate, not what was ordered; stock gets what passed QC.
                   const receivedKg = receiveDraft[poId] ?? String(po.ordered_qty_kg ?? '');
+                  const acceptedKg = acceptDraft[poId] ?? receivedKg;
+                  const heatNo = heatDraft[poId] ?? '';
+                  const lotNeeded = !isClusters;
+                  const canReceive =
+                    Number(receivedKg) > 0 &&
+                    Number(acceptedKg) >= 0 &&
+                    Number(acceptedKg) <= Number(receivedKg) &&
+                    (!lotNeeded || heatNo.trim() !== '');
                   return (
                     <div
                       key={String(po.po_id)}
@@ -905,47 +962,66 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                       </div>
                       <div className="flex flex-wrap gap-1.5 pt-1">
                         {!isReceived && canRun(poRef.cfg, receiveTr, po) && (<>
+                          <label className="flex items-center gap-1 text-[10px] text-slate-500">
+                            Rcvd
+                            <input
+                              type="number"
+                              min="0.1"
+                              step="0.1"
+                              value={receivedKg}
+                              onChange={(e) =>
+                                setReceiveDraft((prev) => ({ ...prev, [poId]: e.target.value }))
+                              }
+                              aria-label={`Kg received against ${poId}`}
+                              title="Weighed-in kg at the gate"
+                              className="w-14 px-1.5 py-1 text-[10px] border border-slate-300 rounded bg-white font-mono"
+                            />
+                          </label>
+                          <label className="flex items-center gap-1 text-[10px] text-slate-500">
+                            OK
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.1"
+                              value={acceptedKg}
+                              onChange={(e) =>
+                                setAcceptDraft((prev) => ({ ...prev, [poId]: e.target.value }))
+                              }
+                              aria-label={`Kg accepted after QC against ${poId}`}
+                              title="Kg that passed incoming QC; the rest is a debit note"
+                              className="w-14 px-1.5 py-1 text-[10px] border border-slate-300 rounded bg-white font-mono"
+                            />
+                          </label>
                           <input
-                            type="number"
-                            min="0.1"
-                            step="0.1"
-                            value={receivedKg}
-                            onChange={(e) =>
-                              setReceiveDraft((prev) => ({ ...prev, [poId]: e.target.value }))
-                            }
-                            aria-label={`Kg received against ${poId}`}
-                            title="Weighed-in kg at the gate"
-                            className="w-16 px-1.5 py-1 text-[10px] border border-slate-300 rounded bg-white font-mono"
+                            type="text"
+                            value={heatNo}
+                            onChange={(e) => setHeatDraft((prev) => ({ ...prev, [poId]: e.target.value }))}
+                            aria-label={`${lotNeeded ? 'Heat / lot no.' : 'Lot no.'} for ${poId}`}
+                            placeholder={lotNeeded ? 'Heat / lot no.' : 'Lot no. (optional)'}
+                            title="From the coil tag or bag label"
+                            className="w-28 px-1.5 py-1 text-[10px] border border-slate-300 rounded bg-white font-mono"
                           />
                           <button
                             type="button"
-                            disabled={busyOp || !(Number(receivedKg) > 0)}
+                            disabled={busyOp || !canReceive}
                             onClick={() =>
                               void handleTransition(
                                 poRef.cfg,
                                 po,
                                 receiveTr,
-                                `Received ${poId} & added ${receivedKg}kg to stock.`,
-                                { received_qty_kg: Number(receivedKg) },
+                                `Received ${poId}: ${acceptedKg} of ${receivedKg}kg accepted into stock.`,
+                                {
+                                  received_qty_kg: Number(receivedKg),
+                                  accepted_qty_kg: Number(acceptedKg),
+                                  heat_lot_no: heatNo.trim(),
+                                },
                               )
                             }
-                            className="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-semibold"
+                            className="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-semibold disabled:opacity-40"
                           >
                             Receive &amp; Restock
                           </button>
                         </>)}
-                        {isUnpaid && can(poRef.cfg, 'can_edit') && (
-                          <button
-                            type="button"
-                            disabled={busyOp}
-                            onClick={() =>
-                              void handleMarkPaid(poRef.cfg, po, String(po.po_id))
-                            }
-                            className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold"
-                          >
-                            Mark Paid
-                          </button>
-                        )}
                       </div>
                     </div>
                   );
@@ -1306,6 +1382,9 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                     <div className="font-mono font-bold text-emerald-900">
                       {String(fg.fg_sku)} · {String(fg.available_pcs)} pcs
                     </div>
+                    {Number(fg.at_vendor_pcs) > 0 && (
+                      <div className="text-[10px] text-amber-700">+{String(fg.at_vendor_pcs)} at vendors</div>
+                    )}
                     <div className="text-slate-700 truncate">
                       {String(fg.item_name)}
                     </div>
@@ -1369,88 +1448,40 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
               </h3>
             </div>
             <div className="p-3.5 space-y-2.5 max-h-64 overflow-y-auto">
-              {salesOrders
-                .filter((s) => s.payment_status !== 'Paid')
-                .map((s) => {
-                  return (
-                    <div
-                      key={String(s.order_id)}
-                      className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] flex items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-mono font-semibold text-slate-800 truncate">
-                          {String(s.order_id)} · {String(s.customer_name)}
-                        </div>
-                        <div className="text-slate-500">
-                          {String(s.order_type)} · ₹
-                          {Number(s.order_total_inr ?? 0).toLocaleString('en-IN')} ·{' '}
-                          <span
-                            className={
-                              s.payment_status === 'Paid'
-                                ? 'text-emerald-700 font-semibold'
-                                : 'text-amber-700 font-semibold'
-                            }
-                          >
-                            {String(s.payment_status)}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="flex gap-1 shrink-0">
-                        {s.payment_status !== 'Paid' && can(salesRef.cfg, 'can_edit') && (
-                          <button
-                            type="button"
-                            disabled={busyOp}
-                            onClick={() =>
-                              void handleMarkPaid(salesRef.cfg, s, String(s.order_id))
-                            }
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold"
-                          >
-                            <CreditCard className="w-3 h-3" />
-                            Mark Paid
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-
-              {expenses
-                .filter((ex) => ex.payment_status === 'Unpaid')
-                .map((ex) => (
+              {pendingPayments.length === 0 ? (
+                <p className="text-xs text-slate-400 text-center py-4">Nothing pending.</p>
+              ) : (
+                pendingPayments.map((p) => (
                   <div
-                    key={String(ex.expense_id)}
-                    className="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200 text-[11px] flex items-center justify-between gap-2"
+                    key={p.id}
+                    className={`p-2.5 rounded-xl border text-[11px] flex items-center justify-between gap-2 ${
+                      p.incoming ? 'bg-slate-50 border-slate-200' : 'bg-amber-50/70 border-amber-200'
+                    }`}
                   >
                     <div className="min-w-0">
-                      <div className="font-semibold text-amber-950 truncate flex items-center gap-1">
-                        <Wallet className="w-3 h-3 text-amber-700 shrink-0" />
-                        {String(ex.category)}: {String(ex.description)}
+                      <div className="font-mono font-semibold text-slate-800 truncate">
+                        {p.id} · {p.party}
                       </div>
-                      <div className="text-amber-800 font-mono">
-                        ₹{Number(ex.amount_inr ?? 0).toLocaleString('en-IN')} · Unpaid
+                      <div className="text-slate-500">
+                        {p.incoming ? 'To collect' : 'To pay'} · {money(p.due)}
+                        {p.paid > 0 ? ` (${money(p.paid)} paid)` : ''}
                       </div>
                     </div>
-                    {can(expRef.cfg, 'can_edit') && (
-                    <button
-                      type="button"
-                      disabled={busyOp}
-                      onClick={() =>
-                        void handleMarkPaid(expRef.cfg, ex, String(ex.expense_id))
-                      }
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold shrink-0"
-                    >
-                      <CreditCard className="w-3 h-3" />
-                      Mark Paid
-                    </button>
+                    {can(p.cfg, 'can_edit') && (
+                      <button
+                        type="button"
+                        disabled={busyOp}
+                        onClick={() => void handleMarkPaid(p.cfg, p.rec, p.id)}
+                        title="Record the full balance as paid"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold shrink-0"
+                      >
+                        <CreditCard className="w-3 h-3" />
+                        Mark Paid
+                      </button>
                     )}
                   </div>
-                ))}
-              {!salesOrders.some((s) => s.payment_status !== 'Paid') &&
-                !expenses.some((ex) => ex.payment_status === 'Unpaid') && (
-                  <p className="text-xs text-slate-400 text-center py-4">
-                    Nothing pending.
-                  </p>
-                )}
+                ))
+              )}
             </div>
           </div>
           )}
@@ -1626,6 +1657,21 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                       }
                       className="w-20 px-2 py-1 text-xs border border-slate-300 rounded-lg font-mono"
                     />
+                    {lotsOf(material_sku).length > 0 && (
+                      <select
+                        value={tapLots[material_sku] ?? ''}
+                        onChange={(e) => setTapLots((prev) => ({ ...prev, [material_sku]: e.target.value }))}
+                        aria-label={`Coil lot for ${material_sku}`}
+                        className="px-2 py-1 text-xs border border-slate-300 rounded-lg font-mono bg-white"
+                      >
+                        <option value="">Lot: pick before completing</option>
+                        {lotsOf(material_sku).map((po) => (
+                          <option key={String(po.po_id)} value={String(po.po_id)}>
+                            {String(po.heat_lot_no || po.po_id)} · {String(po.po_id)}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </label>
                 ))}
 
@@ -1770,11 +1816,13 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                 const made = Number(
                   batches.find((b) => String(b.batch_id) === newHopBatch)?.good_output_pcs,
                 );
-                if (made > 0 && qtySent > made) {
+                const sourceLeg = vendorWorks.find((w) => String(w.work_id) === newHopFromLeg);
+                if (!sourceLeg && made > 0 && qtySent > made) {
                   setActionBanner(null);
                   setActionError(`Only ${made} good pcs were made in ${newHopBatch}. You can't send ${qtySent}.`);
                   return;
                 }
+                const fromPlace = sourceLeg ? String(sourceLeg.to_place ?? '') : newHopFrom.trim() || 'In-House Plant A';
                 const vObj = vendors.find((v) => String(v.vendor_code) === newHopVendor);
                 const sla = Number(vObj?.sla_hours ?? 24) || 24;
                 const existingHops = vendorWorks.filter(
@@ -1792,7 +1840,9 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                       outlet_id: tenantVal,
                       batch_ref: newHopBatch,
                       hop_seq: existingHops.length + 1,
-                      from_place: newHopFrom.trim() || 'In-House Plant A',
+                      from_type: sourceLeg ? 'Vendor' : 'Plant',
+                      prev_work_id: sourceLeg ? newHopFromLeg : '',
+                      from_place: fromPlace,
                       vendor_code: newHopVendor,
                       to_place: String(vObj?.vendor_name ?? newHopVendor),
                       process_step: newHopStep,
@@ -1802,7 +1852,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                       dispatched_at: new Date().toISOString(),
                       due_at: new Date(Date.now() + sla * 3600_000).toISOString(),
                       last_channel: 'In_Person',
-                      last_update_note: `Dispatched from ${newHopFrom} to ${String(
+                      last_update_note: `Dispatched from ${fromPlace} to ${String(
                         vObj?.vendor_name ?? newHopVendor,
                       )}`,
                       status: 'Dispatched',
@@ -1811,7 +1861,8 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                     currentUser,
                   );
                   setShowNewHopForm(false);
-                }, `Dispatched ${newHopBatch} from ${newHopFrom} → ${String(vObj?.vendor_name ?? newHopVendor)}`);
+                  setNewHopFromLeg('');
+                }, `Dispatched ${newHopBatch} from ${fromPlace} → ${String(vObj?.vendor_name ?? newHopVendor)}`);
               }}
               className="p-4 bg-indigo-50/60 border-b border-indigo-200 grid grid-cols-1 sm:grid-cols-6 gap-2.5 items-end"
             >
@@ -1835,13 +1886,35 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                 <label className="block text-[10px] font-semibold text-slate-600 mb-1">
                   From Place
                 </label>
-                <input
-                  type="text"
-                  value={newHopFrom}
-                  onChange={(e) => setNewHopFrom(e.target.value)}
-                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
-                  required
-                />
+                <select
+                  value={newHopFromLeg}
+                  onChange={(e) => setNewHopFromLeg(e.target.value)}
+                  aria-label="Pieces come from"
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg mb-1"
+                >
+                  <option value="">Plant (in-house)</option>
+                  {vendorWorks
+                    .filter((w) => String(w.batch_ref) === newHopBatch && w.status !== 'Returned')
+                    .map((w) => {
+                      const left =
+                        Number(w.qty_sent_pcs ?? 0) - Number(w.qty_forwarded_pcs ?? 0);
+                      return (
+                        <option key={String(w.work_id)} value={String(w.work_id)}>
+                          {String(w.to_place)} ({left} pcs there, {String(w.work_id)})
+                        </option>
+                      );
+                    })}
+                </select>
+                {!newHopFromLeg && (
+                  <input
+                    type="text"
+                    value={newHopFrom}
+                    onChange={(e) => setNewHopFrom(e.target.value)}
+                    aria-label="Bay or store the pieces leave from"
+                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                    required
+                  />
+                )}
               </div>
               <div>
                 <label className="block text-[10px] font-semibold text-slate-600 mb-1">
@@ -2013,7 +2086,7 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                                             : 'Ready_For_Pickup',
                                       );
                                       setCheckinNote('');
-                                      setCheckinReturnedQty(String(hop.qtySent));
+                                      setCheckinReturnedQty(String(hop.qtySent - Number(hop.raw.qty_forwarded_pcs ?? 0)));
                                     }
                                   }}
                                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200"
@@ -2035,7 +2108,9 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                                             'Call',
                                             'Confirmed physically returned back in-house.',
                                             currentUser,
-                                            hop.qtySent,
+                                            hop.qtySent - Number(hop.raw.qty_forwarded_pcs ?? 0),
+                                            undefined,
+                                            modules,
                                           )
                                           .then(() => undefined),
                                       `Marked ${hop.workId} returned in-house`,
@@ -2114,16 +2189,17 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                                     onClick={() =>
                                       void runSafe(async () => {
                                         // Blank means "all came back"; 0 is a real answer (all scrapped).
+                                        const held = hop.qtySent - Number(hop.raw.qty_forwarded_pcs ?? 0);
                                         const returned =
                                           checkinReturnedQty.trim() === ''
-                                            ? hop.qtySent
+                                            ? held
                                             : Number(checkinReturnedQty);
                                         if (
                                           checkinStatus === 'Returned' &&
-                                          !(Number.isInteger(returned) && returned >= 0 && returned <= hop.qtySent)
+                                          !(Number.isInteger(returned) && returned >= 0 && returned <= held)
                                         ) {
                                           throw new Error(
-                                            `Returned qty must be a whole number from 0 to ${hop.qtySent}.`,
+                                            `Returned qty must be a whole number from 0 to ${held}.`,
                                           );
                                         }
                                         await branchManager.advanceVendorWorkStage(
@@ -2134,6 +2210,8 @@ export const ControlTower: React.FC<ControlTowerProps> = ({
                                           checkinNote || `${checkinChannel} update -> ${checkinStatus}`,
                                           currentUser,
                                           checkinStatus === 'Returned' ? returned : undefined,
+                                          undefined,
+                                          modules,
                                         );
                                         setActiveWorkCheckinId('');
                                       }, `Logged ${checkinChannel} check-in on ${hop.workId} (${checkinStatus})`)

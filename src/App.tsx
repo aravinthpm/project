@@ -30,8 +30,8 @@ import { NavSection, Sidebar } from './components/Sidebar';
 import { SubPagesWorkspace } from './components/SubPagesWorkspace';
 import { VisualDbFlow } from './components/VisualDbFlow';
 import { WorkspaceSettingsModal } from './components/WorkspaceSettingsModal';
-import { branchManager, SaveExecutionResult } from './db/branchManager';
-import { ensureDemoSeeded } from './db/seedData';
+import { branchManager, isSystemTable, SaveExecutionResult } from './db/branchManager';
+import { ensureDemoSeeded, isDemoDataOutdated } from './db/seedData';
 import { RecordData } from './omd/evaluator';
 import { parseOmd } from './omd/parser';
 import {
@@ -115,6 +115,15 @@ export function App() {
       setIsInitializing(true);
       try {
         await refreshCatalogForUser(currentUser);
+        if (mounted && currentUser && (await isDemoDataOutdated())) {
+          setBanner({
+            title: 'This browser holds demo data from an older version',
+            details: [
+              'Your records are kept. New screens and fields need the new demo data: an admin can load it with Reset Demo Data in the sidebar, which erases every record in this browser.',
+            ],
+            error: true,
+          });
+        }
       } finally {
         if (mounted) setIsInitializing(false);
       }
@@ -364,7 +373,7 @@ export function App() {
     const pk = String(record[config.database.primary_key] ?? '');
     for (const name of transition.requires ?? []) {
       const label = config.schema.find((f) => f.name === name)?.label ?? name;
-      const answer = window.prompt(`${transition.label} ${pk}: ${label}`, String(record[name] ?? ''));
+      const answer = window.prompt(`${transition.label} ${pk}: ${label}`, record[name] ? String(record[name]) : '');
       if (answer === null) return;
       values[name] = answer.trim();
     }
@@ -397,14 +406,29 @@ export function App() {
     const config = parsedActive.config;
     const pkVal = String(record[config.database.primary_key] ?? '');
     if (!pkVal) return;
+    const inr = (n: unknown) => `₹${Number(n ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
     try {
-      const res = await branchManager.markRecordPaid(config, record, currentUser);
-      setBanner({
-        title: `Marked ${pkVal} as Paid`,
-        details: [`Settled at ${String(res.savedRecord.paid_at ?? '')}`],
-      });
+      if (config.sub_schemas.some((t) => t.name === 'payments')) {
+        const due = Number(record.balance_due_inr);
+        const answer = window.prompt(`Payment against ${pkVal} (balance due ${inr(due)}). Amount in ₹:`, String(due));
+        if (answer === null) return;
+        const amount = Number(answer.replace(/[₹,\s]/g, ''));
+        const res = await branchManager.recordPayment(config, record, amount, currentUser);
+        setBanner({
+          title: `Recorded ${inr(amount)} against ${pkVal}`,
+          details: [
+            `${String(res.savedRecord.payment_status)} · balance due ${inr(res.savedRecord.balance_due_inr)}`,
+          ],
+        });
+      } else {
+        const res = await branchManager.markRecordPaid(config, record, currentUser);
+        setBanner({
+          title: `Marked ${pkVal} as Paid`,
+          details: [`Settled at ${String(res.savedRecord.paid_at ?? '')}`],
+        });
+      }
     } catch (err) {
-      showError(`Could not mark ${pkVal} as Paid`, err);
+      showError(`Could not record payment on ${pkVal}`, err);
     }
     setRecords(await branchManager.mountScreenBranch(config, currentUser));
   };
@@ -784,7 +808,7 @@ export function App() {
             )}
 
             {activeSection === 'logs' && (
-              <DiagnosticHistoryView currentUser={currentUser} />
+              <DiagnosticHistoryView currentUser={currentUser} modules={modules} />
             )}
 
             {activeSection === 'visual_db' && (
@@ -869,7 +893,7 @@ export function App() {
                               clone[f.name] = rec[f.name];
                             }
                           }
-                          for (const t of config.sub_schemas) clone[t.name] = rec[t.name];
+                          for (const t of config.sub_schemas) if (!isSystemTable(t)) clone[t.name] = rec[t.name];
                           const pay = config.schema.find((f) => f.name === 'payment_status');
                           if (pay) clone.payment_status = pay.default ?? 'Unpaid';
                           if (config.workflow?.initial) {

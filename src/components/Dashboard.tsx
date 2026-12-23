@@ -74,6 +74,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       'alert_prod_delay',
       'alert_maint',
       'alert_unpaid',
+      'alert_receivables',
     ],
     customWidgets: [],
     pinnedModuleIds: [],
@@ -103,6 +104,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         'alert_prod_delay',
         'alert_maint',
         'alert_unpaid',
+        'alert_receivables',
       ];
       const mergedOrder = Array.from(
         new Set([...savedLayout.cardOrder, ...defaultOrder]),
@@ -235,17 +237,36 @@ export const Dashboard: React.FC<DashboardProps> = ({
     (r) => r.status === 'QC_Hold',
   );
 
+  // Revenue excludes GST (tax collected for the government is not sales).
   const totalSales = (salesSummary?.records ?? []).reduce(
-    (sum, r) => sum + (Number(r.order_total_inr) || 0),
+    (sum, r) => sum + (Number(r.taxable_value_inr ?? r.order_total_inr) || 0),
     0,
   );
+  // Dues are balances owed now: received supplier bills and expenses, not open POs (those are commitments).
+  const due = (r: RecordData, whole: string) =>
+    r.balance_due_inr !== undefined && r.balance_due_inr !== null
+      ? Math.max(0, Number(r.balance_due_inr) || 0)
+      : r.payment_status !== 'Paid'
+        ? Number(r[whole]) || 0
+        : 0;
   const unpaidPosVal = (poSummary?.records ?? [])
-    .filter((p) => p.payment_status !== 'Paid')
-    .reduce((s, p) => s + (Number(p.po_total_inr) || 0), 0);
-  const unpaidExpVal = (expSummary?.records ?? [])
-    .filter((e) => e.payment_status !== 'Paid')
-    .reduce((s, e) => s + (Number(e.amount_inr) || 0), 0);
-  const totalUnpaidDues = unpaidPosVal + unpaidExpVal;
+    .filter((p) => p.po_status === 'Received')
+    .reduce((s, p) => s + due(p, 'po_total_inr'), 0);
+  const unpaidExpVal = (expSummary?.records ?? []).reduce((s, e) => s + due(e, 'amount_inr'), 0);
+  const totalUnpaidDues = Math.round(unpaidPosVal + unpaidExpVal);
+
+  // Receivables by age of the invoice (or dispatch, or order date while undispatched).
+  const agingBuckets = [0, 0, 0, 0]; // 0-30, 31-60, 61-90, 90+ days
+  for (const r of salesSummary?.records ?? []) {
+    const owed = due(r, 'order_total_inr');
+    if (owed <= 0 || r.status === 'Draft') continue;
+    const since = Date.parse(String(r.invoiced_at || r.dispatched_at || r.created_at || ''));
+    const days = Number.isFinite(since) ? (Date.now() - since) / 86_400_000 : 0;
+    agingBuckets[days > 90 ? 3 : days > 60 ? 2 : days > 30 ? 1 : 0] += owed;
+  }
+  const receivablesDue = Math.round(agingBuckets.reduce((a, b) => a + b, 0));
+  const overdueReceivables = Math.round(agingBuckets[1] + agingBuckets[2] + agingBuckets[3]);
+  const inr = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}`;
 
   const builtInCards: Record<
     string,
@@ -277,7 +298,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       targetModuleId: rawSummary?.module.id,
     },
     kpi_sales: {
-      label: 'Outlet & Bulk Sales',
+      label: 'Sales (excl. GST)',
       value: `₹${totalSales.toLocaleString('en-IN')}`,
       sub:
         currentUser.outletId !== 'HQ' && currentUser.role !== 'owner'
@@ -362,13 +383,23 @@ export const Dashboard: React.FC<DashboardProps> = ({
       severity: downMachines.length > 0 ? 'warn' : 'ok',
       targetModuleId: machinesSummary?.module.id,
     },
+    alert_receivables: {
+      label: 'ALERT: Receivables Ageing',
+      value: inr(receivablesDue),
+      sub: `0-30d ${inr(agingBuckets[0])} · 31-60d ${inr(agingBuckets[1])} · 61-90d ${inr(agingBuckets[2])} · 90d+ ${inr(agingBuckets[3])}`,
+      icon: <Wallet className="w-4 h-4 text-rose-600" />,
+      visible: Boolean(salesSummary),
+      isAlert: true,
+      severity: agingBuckets[3] > 0 || agingBuckets[2] > 0 ? 'danger' : overdueReceivables > 0 ? 'warn' : 'ok',
+      targetModuleId: salesSummary?.module.id,
+    },
     alert_unpaid: {
-      label: 'ALERT: Unpaid POs & Bills',
+      label: 'ALERT: Bills to Pay',
       value: `₹${totalUnpaidDues.toLocaleString('en-IN')}`,
       sub:
         totalUnpaidDues > 0
-          ? 'Pending vendor POs or electricity/rent bills'
-          : 'All bills & POs settled',
+          ? `Supplier bills ${inr(unpaidPosVal)} · expenses ${inr(unpaidExpVal)}`
+          : 'All supplier bills & expenses settled',
       icon: <Wallet className="w-4 h-4 text-amber-600" />,
       visible: Boolean(poSummary || expSummary),
       isAlert: true,

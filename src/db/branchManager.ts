@@ -1,6 +1,7 @@
 import Dexie, { Table } from 'dexie';
 import {
   computeRecordFields,
+  isComputedDbType,
   evaluateExpression,
   evaluateFilter,
   evaluateSlaStatus,
@@ -67,6 +68,28 @@ export function describeMaterials(record: RecordData): string {
 
 function invertTrigger(t: AutomationTrigger): AutomationTrigger {
   return { ...t, action: t.action === 'increment' ? 'decrement' : 'increment' };
+}
+
+/** A line table with no form columns (payments) is written only by the system. */
+export function isSystemTable(t: OmdConfig['sub_schemas'][number]): boolean {
+  return !t.fields.some((c) => c.show_in_form);
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+/** Blank, null and undefined are one value; 520 and "520" are one value. */
+function sameValue(a: unknown, b: unknown): boolean {
+  const norm = (v: unknown) => (v === undefined || v === null ? '' : String(v));
+  return norm(a) === norm(b);
+}
+
+/** One trigger applied to one source (a record, or one of its lines). */
+interface PostingOp {
+  trigger: AutomationTrigger;
+  source: RecordData;
+  tenant: TenantGuard | null;
 }
 
 export interface TelemetryEvent {
@@ -352,8 +375,11 @@ export class BranchDatabaseManager {
     user: DemoUser,
     returnedQtyPcs?: number,
     nextDueAt?: string,
+    allModules: OmdModuleRecord[] = [],
   ): Promise<RecordData> {
     const nowIso = new Date().toISOString();
+    const sf = config.workflow?.state_field ?? 'status';
+    const fromStatus = String(workRecord[sf] ?? '');
     const updated: RecordData = {
       ...workRecord,
       status: nextStatus,
@@ -384,7 +410,26 @@ export class BranchDatabaseManager {
       }
     }
 
-    const res = await this.updateRecordWithAutomation(config, updated, user);
+    let res: SaveExecutionResult;
+    if (config.workflow && nextStatus !== fromStatus) {
+      // A stage move is a workflow step, so "Returned" runs its stock postings.
+      const tr = config.workflow.transitions.find(
+        (t) => t.to === nextStatus && t.from.includes(fromStatus),
+      );
+      if (!tr) {
+        throw new ConstraintError('vendor_stage', `A leg can't move from ${fromStatus} to ${nextStatus}.`);
+      }
+      res = await this.executeWorkflowTransition(
+        config,
+        { ...updated, [sf]: fromStatus },
+        tr,
+        allModules,
+        user,
+        returnedQtyPcs !== undefined ? { qty_returned_pcs: returnedQtyPcs } : {},
+      );
+    } else {
+      res = await this.updateRecordWithAutomation(config, updated, user, undefined, undefined, allModules);
+    }
     const tenant = this.recordTenant(config, res.savedRecord);
     await this.addComment({
       companyId: user.companyId,
@@ -789,10 +834,12 @@ export class BranchDatabaseManager {
     return this.applyScopeFilters(config, allRows, user);
   }
 
+  /** context: the record (or line over its record) being edited; a link filter reads it as this.<col>. */
   async queryCorrelationOptions(
     link: CorrelationLink,
     user?: DemoUser,
     sourceConfig?: OmdConfig,
+    context?: RecordData,
   ): Promise<CorrelationOption[]> {
     const db = await this.openBranchStoreForLookup(
       link.target_branch,
@@ -804,7 +851,7 @@ export class BranchDatabaseManager {
     const filtered = rows.filter(
       (row) =>
         this.isRowWithinTenant(guard, row) &&
-        evaluateFilter(link.filter, row, row, user),
+        evaluateFilter(link.filter, row, context ?? row, user),
     );
 
     this.emitTelemetry({
@@ -1033,8 +1080,12 @@ export class BranchDatabaseManager {
       if (!sku || !(Number(row.qty_kg) > 0)) {
         fail('Every material line needs a material and a quantity above 0 kg.');
       }
-      if (seen.has(sku)) fail(`${sku} is listed twice. Combine it into one line.`);
-      seen.add(sku);
+      // The same material from two coils (lots) is two lines; the same lot twice is a typo.
+      const key = `${sku}|${String(row.lot_po_id ?? '')}`;
+      if (seen.has(key)) {
+        fail(`${sku}${row.lot_po_id ? ` from lot ${String(row.lot_po_id)}` : ''} is listed twice. Combine it into one line.`);
+      }
+      seen.add(key);
     }
   }
 
@@ -1152,7 +1203,14 @@ export class BranchDatabaseManager {
     const table = db.table(store);
     const existing = (await table.toArray()) as RecordData[];
 
-    const prepared = normalizeMaterialLines(config, draft);
+    const prepared = normalizeMaterialLines(config, { ...draft });
+    // Same defaults the form starts from, so a record made by the tower or an API matches one typed in.
+    for (const f of config.schema) {
+      if (prepared[f.name] === undefined && f.default !== undefined && f.name !== config.tenancy?.tenant_field) {
+        prepared[f.name] = f.default;
+      }
+    }
+    this.resetReadonly(config, prepared);
     await this.fillLineAutoValues(config, prepared);
 
     let record: RecordData = computeRecordFields(
@@ -1227,6 +1285,8 @@ export class BranchDatabaseManager {
     this.assertSecondaryKeysUnique(config, record, existing);
     this.assertMaterialLines(config, record);
     await this.assertReferencesWithinTenant(config, record, user);
+    this.assertRequired(config, record);
+    this.assertPatterns(config, record);
     await this.assertConstraints(config, record, user, 'create');
     this.syncSlaTimers(config, record);
 
@@ -1238,6 +1298,8 @@ export class BranchDatabaseManager {
     );
     // Set even when empty, so a cloned draft can't carry another record's postings.
     record._posted_triggers = firing.map((t) => t.name);
+    const ops = firing.flatMap((t) => this.expandOps(t, record, this.recordTenant(config, record)));
+    await this.assertPostingsFit(ops, allModules);
 
     await table.put(record);
     this.emitTelemetry({
@@ -1262,18 +1324,7 @@ export class BranchDatabaseManager {
       });
     }
 
-    const executedTriggers: string[] = [];
-    for (const item of firing) {
-      const summary = await this.runTrigger(
-        item,
-        record,
-        allModules,
-        user,
-        this.recordTenant(config, record),
-      );
-      if (summary) executedTriggers.push(summary);
-    }
-
+    const executedTriggers = await this.runPostings(ops, allModules, user);
     return { savedRecord: record, appliedRules, executedTriggers };
   }
 
@@ -1311,6 +1362,11 @@ export class BranchDatabaseManager {
     }
 
     const prepared = normalizeMaterialLines(config, draft);
+    if (original) {
+      this.resetReadonly(config, prepared, original);
+      this.assertLockAllows(config, original, prepared);
+      this.assertPostedOnlyUnchanged(config, original, prepared);
+    }
     await this.fillLineAutoValues(config, prepared);
 
     let record: RecordData = computeRecordFields(
@@ -1340,9 +1396,13 @@ export class BranchDatabaseManager {
     this.assertSecondaryKeysUnique(config, record, existingAll);
     this.assertMaterialLines(config, record);
     await this.assertReferencesWithinTenant(config, record, user);
+    this.assertRequired(config, record);
+    this.assertPatterns(config, record);
     await this.assertConstraints(config, record, user, 'update');
     if (original) this.assertPostedKeysUnchanged(config, original, record, user);
     this.syncSlaTimers(config, record);
+    const ops = original && allModules ? this.planQuantityDeltas(config, original, record, user) : [];
+    if (ops.length) await this.assertPostingsFit(ops, allModules!);
 
     // Preserve immutable old record snapshot if any tier: "static" attribute changed!
     let staticChangesLogged = 0;
@@ -1396,11 +1456,8 @@ export class BranchDatabaseManager {
       store,
       detail: `Updated ${String(record[primary_key])} in "${store}"`,
     });
-    if (original && allModules) {
-      await this.postQuantityDeltas(config, original, record, allModules, user);
-    }
-
-    return { savedRecord: record, appliedRules, executedTriggers: [], staticChangesLogged };
+    const executedTriggers = ops.length ? await this.runPostings(ops, allModules!, user) : [];
+    return { savedRecord: record, appliedRules, executedTriggers, staticChangesLogged };
   }
 
   async markRecordPaid(
@@ -1408,6 +1465,9 @@ export class BranchDatabaseManager {
     record: RecordData,
     user?: DemoUser,
   ): Promise<SaveExecutionResult> {
+    if (config.sub_schemas.some((t) => t.name === 'payments')) {
+      return this.recordPayment(config, record, Number(record.balance_due_inr), user);
+    }
     const updated: RecordData = {
       ...record,
       payment_status: 'Paid',
@@ -1427,6 +1487,28 @@ export class BranchDatabaseManager {
     if (!config.workflow) {
       throw new Error('Module does not define @workflow');
     }
+    // System-kept fields (readonly counters, postings) come from the stored row, never a stale screen.
+    const pkName = config.database.primary_key;
+    const storedDb = await this.openBranchDb(
+      config.database.branch,
+      config.database.store,
+      pkName,
+      config.database.secondary_keys,
+    );
+    const stored = (await storedDb.table(config.database.store).get(String(record[pkName] ?? ''))) as
+      | RecordData
+      | undefined;
+    if (stored) {
+      // The stored status decides, so a second click on Dispatch finds the order already dispatched.
+      record = {
+        ...record,
+        _posted_triggers: stored._posted_triggers,
+        [config.workflow.state_field]: stored[config.workflow.state_field],
+      };
+      for (const f of config.schema) if (f.readonly) record[f.name] = stored[f.name];
+      for (const t of config.sub_schemas) if (isSystemTable(t)) record[t.name] = stored[t.name];
+      record = computeRecordFields(config.schema, record, config.sub_schemas); // totals follow them
+    }
     this.assertTenantWriteAllowed(config, record, user, 'transition');
 
     const stateField = config.workflow.state_field;
@@ -1436,6 +1518,12 @@ export class BranchDatabaseManager {
     }
     if (user && !transition.allowed_roles.includes(user.role)) {
       throw new Error(`Role "${user.role}" cannot run "${transition.label}"`);
+    }
+    if (transition.not_by_creator && user && record.created_by === user.id) {
+      throw new ConstraintError(
+        'maker_checker',
+        `You created ${String(record[config.database.primary_key] ?? 'this record')}; someone else (${transition.allowed_roles.join(' / ')}) must ${transition.label}.`,
+      );
     }
 
     const nowIso = new Date().toISOString();
@@ -1450,6 +1538,17 @@ export class BranchDatabaseManager {
       for (const name of transition.requires) {
         const field = config.schema.find((f) => f.name === name);
         const value = values[name] ?? record[name];
+        const isText = ['string', 'text', 'enum', 'foreign_key'].includes(field?.db_type ?? '');
+        if (isText) {
+          if (!String(value ?? '').trim()) {
+            throw new ConstraintError(
+              `requires_${name}`,
+              `Enter "${field?.label ?? name}" to ${transition.label}.`,
+            );
+          }
+          updated[name] = String(value).trim();
+          continue;
+        }
         const min = field?.min ?? 0;
         if (value === undefined || value === '' || !(Number(value) >= min)) {
           throw new ConstraintError(
@@ -1459,6 +1558,7 @@ export class BranchDatabaseManager {
         }
         updated[name] = Number(value);
       }
+      this.assertPatterns(config, updated);
       updated = computeRecordFields(config.schema, updated, config.sub_schemas);
       // Rules such as the scrap QC hold can only be judged once output is known.
       // A record already in the rule's target state has passed that review.
@@ -1484,8 +1584,14 @@ export class BranchDatabaseManager {
         updated.run_hours = Math.round(((Date.now() - startMs) / 3_600_000) * 100) / 100;
       }
     }
-    if (config.database.store.includes('purchase') && transition.to === 'Received') {
-      updated.received_at = nowIso;
+    // A datetime field named <state>_at (received_at, invoiced_at, approved_at…) is stamped on entering it.
+    const stamp = `${transition.to.toLowerCase()}_at`;
+    if (config.schema.some((f) => f.name === stamp) && !updated[stamp]) {
+      updated[stamp] = nowIso;
+    }
+    const byField = `${transition.to.toLowerCase()}_by`;
+    if (user && config.schema.some((f) => f.name === byField) && !updated[byField]) {
+      updated[byField] = user.name;
     }
     if (config.database.store.includes('machines')) {
       if (transition.to === 'Maintenance') {
@@ -1509,6 +1615,8 @@ export class BranchDatabaseManager {
         (!item.when || evaluateFilter(item.when, updated, updated, user)),
     );
     updated._posted_triggers = [...prev, ...firing.map((t) => t.name)];
+    const ops = firing.flatMap((t) => this.expandOps(t, updated, this.recordTenant(config, updated)));
+    await this.assertPostingsFit(ops, allModules);
 
     const { branch, store, primary_key, secondary_keys } = config.database;
     const db = await this.openBranchDb(branch, store, primary_key, secondary_keys);
@@ -1566,18 +1674,7 @@ export class BranchDatabaseManager {
       });
     }
 
-    const executedTriggers: string[] = [];
-    for (const item of firing) {
-      const summary = await this.runTrigger(
-        item,
-        updated,
-        allModules,
-        user,
-        this.recordTenant(config, updated),
-      );
-      if (summary) executedTriggers.push(summary);
-    }
-
+    const executedTriggers = await this.runPostings(ops, allModules, user);
     return { savedRecord: updated, appliedRules, executedTriggers };
   }
 
@@ -1717,8 +1814,11 @@ export class BranchDatabaseManager {
           ...req.proposedPatch,
           updated_at: new Date().toISOString(),
         };
+        let ops: PostingOp[] = [];
         if (parsed && parsed.ok) {
           updated = normalizeMaterialLines(parsed.config, updated);
+          this.resetReadonly(parsed.config, updated, existing);
+          this.assertPostedOnlyUnchanged(parsed.config, existing, updated);
           updated = computeRecordFields(
             parsed.config.schema,
             updated,
@@ -1726,11 +1826,11 @@ export class BranchDatabaseManager {
           );
           this.assertPostedKeysUnchanged(parsed.config, existing, updated, reviewer);
           await this.assertConstraints(parsed.config, updated, reviewer, 'update');
+          ops = this.planQuantityDeltas(parsed.config, existing, updated, reviewer);
+          await this.assertPostingsFit(ops, allModules);
         }
         await table.put(updated);
-        if (parsed && parsed.ok) {
-          await this.postQuantityDeltas(parsed.config, existing, updated, allModules, reviewer);
-        }
+        await this.runPostings(ops, allModules, reviewer);
       }
     }
 
@@ -1751,39 +1851,33 @@ export class BranchDatabaseManager {
 
   /**
    * A stock trigger already posted this record's quantity (e.g. good output into FG stock).
-   * When an edit or approved correction changes that quantity, post only the difference.
+   * When an edit or approved correction changes it, post only the difference; for a line table
+   * (materials issued) take the old lines back and post the new ones.
    */
-  private async postQuantityDeltas(
+  private planQuantityDeltas(
     config: OmdConfig,
     before: RecordData,
     after: RecordData,
-    allModules: OmdModuleRecord[],
     user?: DemoUser,
-  ): Promise<void> {
+  ): PostingOp[] {
+    const ops: PostingOp[] = [];
     for (const item of this.postedTriggers(config, before, user)) {
       if (item.action !== 'increment' && item.action !== 'decrement') continue;
       if (item.for_each) {
-        // Line tables (materials issued): undo the old lines, post the new ones.
         const same =
-          JSON.stringify(before[item.for_each] ?? []) ===
-          JSON.stringify(after[item.for_each] ?? []);
+          JSON.stringify(before[item.for_each] ?? []) === JSON.stringify(after[item.for_each] ?? []);
         if (same) continue;
-        await this.runTrigger(invertTrigger(item), before, allModules, user, this.recordTenant(config, before));
-        await this.runTrigger(item, after, allModules, user, this.recordTenant(config, after));
+        ops.push(...this.expandOps(invertTrigger(item), before, this.recordTenant(config, before)));
+        ops.push(...this.expandOps(item, after, this.recordTenant(config, after)));
         continue;
       }
       const delta =
         Number(evaluateExpression(item.by_value, after, after) ?? 0) -
         Number(evaluateExpression(item.by_value, before, before) ?? 0);
       if (!Number.isFinite(delta) || delta === 0) continue;
-      await this.executeTrigger(
-        { ...item, by_value: String(delta) },
-        after,
-        allModules,
-        user,
-        this.recordTenant(config, after),
-      );
+      ops.push({ trigger: { ...item, by_value: String(delta) }, source: after, tenant: this.recordTenant(config, after) });
     }
+    return ops;
   }
 
   /** Triggers that have already changed another branch for this record. */
@@ -1820,17 +1914,13 @@ export class BranchDatabaseManager {
   }
 
   /** Undo what a record posted to other branches, so deleting it leaves stock as if it never happened. */
-  private async reversePostings(
-    config: OmdConfig,
-    rec: RecordData,
-    allModules: OmdModuleRecord[],
-    user?: DemoUser,
-  ): Promise<void> {
+  private planReversal(config: OmdConfig, rec: RecordData, user?: DemoUser): PostingOp[] {
     const posted = this.postedTriggers(config, rec, user);
     const tenant = this.recordTenant(config, rec);
+    const ops: PostingOp[] = [];
     for (const t of posted) {
       if (t.action === 'increment' || t.action === 'decrement') {
-        await this.runTrigger(invertTrigger(t), rec, allModules, user, tenant);
+        ops.push(...this.expandOps(invertTrigger(t), rec, tenant));
       } else if (t.on === 'record_created') {
         // A hold set at creation (machine Busy) is lifted by the module's own release trigger.
         const release = config.automations.find(
@@ -1842,9 +1932,157 @@ export class BranchDatabaseManager {
             r.target_field === t.target_field &&
             !posted.includes(r),
         );
-        if (release) await this.executeTrigger(release, rec, allModules, user, tenant);
+        if (release) ops.push({ trigger: release, source: { ...rec, _deleted: true }, tenant });
       }
     }
+    return ops;
+  }
+
+  /** Read-only fields come from the system: a link's auto_fill when the link is (re)picked, else the stored value. */
+  private resetReadonly(config: OmdConfig, draft: RecordData, original?: RecordData): void {
+    for (const f of config.schema) {
+      if (!f.readonly) continue;
+      const feeding = config.correlations.filter(
+        (l) => !l.local_field.includes('.') && Object.keys(l.auto_fill ?? {}).includes(f.name),
+      );
+      const relinked =
+        !original ||
+        feeding.some((l) => String(original[l.local_field] ?? '') !== String(draft[l.local_field] ?? ''));
+      if (original && !relinked) draft[f.name] = original[f.name];
+      else if (feeding.length) delete draft[f.name];
+      else draft[f.name] = original ? original[f.name] : f.default;
+    }
+    for (const t of config.sub_schemas) {
+      if (isSystemTable(t)) {
+        // Payments only grow through Record Payment: a clone starts with none, a stale screen can't drop any.
+        const kept = Array.isArray(original?.[t.name]) ? (original![t.name] as RecordData[]) : [];
+        const sent = Array.isArray(draft[t.name]) ? (draft[t.name] as RecordData[]) : [];
+        draft[t.name] = original ? [...kept, ...sent.slice(kept.length)] : [];
+        continue;
+      }
+      const ro = t.fields.filter((c) => c.readonly).map((c) => c.name);
+      if (!ro.length || !Array.isArray(draft[t.name])) continue;
+      draft[t.name] = (draft[t.name] as RecordData[]).map((row) => {
+        const next = { ...row };
+        for (const c of ro) delete next[c];
+        return next;
+      });
+    }
+  }
+
+  /** Stock-like fields are typed once (opening balance); after that only postings move them. */
+  private assertPostedOnlyUnchanged(config: OmdConfig, before: RecordData, after: RecordData): void {
+    for (const f of config.schema) {
+      if (!f.posted_only || sameValue(before[f.name], after[f.name])) continue;
+      throw new ConstraintError(
+        'posted_only',
+        `"${f.label}" on ${String(before[config.database.primary_key] ?? '')} can't be typed over: it changes only through postings (receipts, issues, dispatches, stock counts). Record a stock count to correct it.`,
+      );
+    }
+  }
+
+  /** The form checks `required` too, but records also arrive from the tower, imports and code. */
+  private assertRequired(config: OmdConfig, record: RecordData): void {
+    for (const f of config.schema) {
+      if (!f.required || f.readonly || isComputedDbType(f.db_type)) continue;
+      if (f.name === config.tenancy?.tenant_field) continue;
+      if (f.visible_when && !evaluateFilter(f.visible_when, record, record)) continue;
+      const v = record[f.name];
+      if (v === undefined || v === null || String(v).trim() === '') {
+        throw new ConstraintError(`required_${f.name}`, `"${f.label}" is required.`);
+      }
+    }
+  }
+
+  private assertPatterns(config: OmdConfig, record: RecordData): void {
+    for (const f of config.schema) {
+      const v = record[f.name];
+      if (!f.pattern || v === undefined || v === null || v === '') continue;
+      let re: RegExp;
+      try {
+        re = new RegExp(f.pattern);
+      } catch {
+        continue;
+      }
+      if (!re.test(String(v))) {
+        throw new ConstraintError(
+          `pattern_${f.name}`,
+          `"${f.label}" ${String(v)} doesn't look right${f.placeholder ? ` (expected like ${f.placeholder})` : ''}.`,
+        );
+      }
+    }
+  }
+
+  /**
+   * A record in a lock_editing_in state is closed: only fields named in editable_when_locked may
+   * change, and a line table named there only takes new lines (payments against an invoice).
+   */
+  private assertLockAllows(config: OmdConfig, original: RecordData, draft: RecordData): void {
+    const wf = config.workflow;
+    const state = wf ? String(original[wf.state_field] ?? '') : '';
+    if (!wf || !wf.lock_editing_in.includes(state)) return;
+    const allowed = new Set(wf.editable_when_locked ?? []);
+    const changed: string[] = [];
+    for (const f of config.schema) {
+      if (isComputedDbType(f.db_type) || f.readonly || allowed.has(f.name)) continue;
+      if (f.name === wf.state_field) continue;
+      if (!sameValue(original[f.name], draft[f.name])) changed.push(f.label);
+    }
+    for (const t of config.sub_schemas) {
+      const cols = t.fields.filter((c) => !isComputedDbType(c.db_type) && !c.readonly).map((c) => c.name);
+      const key = (rows: unknown) =>
+        ((Array.isArray(rows) ? rows : []) as RecordData[]).map((r) => cols.map((c) => String(r[c] ?? '')));
+      const before = key(original[t.name]);
+      const after = key(draft[t.name]);
+      const kept = allowed.has(t.name) ? after.slice(0, before.length) : after;
+      const ok =
+        JSON.stringify(kept) === JSON.stringify(before) &&
+        (allowed.has(t.name) ? after.length >= before.length : true);
+      if (!ok) changed.push(allowed.has(t.name) ? `${t.label} (existing lines)` : t.label);
+    }
+    if (changed.length === 0) return;
+    throw new ConstraintError(
+      'locked',
+      `${String(original[config.database.primary_key] ?? '')} is ${state} and locked: ${changed.join(', ')} can't be edited.${
+        config.governance ? ' Propose a change request instead.' : ''
+      }`,
+    );
+  }
+
+  /** Money received or paid against a record that keeps a "payments" line table. */
+  async recordPayment(
+    config: OmdConfig,
+    record: RecordData,
+    amount: number,
+    user?: DemoUser,
+    mode = 'Bank',
+    reference = '',
+  ): Promise<SaveExecutionResult> {
+    this.assertRoleAllowed(config, user, 'can_edit');
+    const pkName = config.database.primary_key;
+    const pk = String(record[pkName] ?? '');
+    const db = await this.openBranchDb(config.database.branch, config.database.store, pkName, config.database.secondary_keys);
+    record = ((await db.table(config.database.store).get(pk)) as RecordData | undefined) ?? record;
+    const due = record.balance_due_inr;
+    if (due === null || due === undefined || due === '') {
+      throw new ConstraintError('payment_due', `${pk} has no amount due yet.`);
+    }
+    if (!(amount > 0)) throw new ConstraintError('payment_amount', 'Enter an amount above 0.');
+    if (amount > Number(due) + 0.005) {
+      throw new ConstraintError(
+        'payment_amount',
+        `${pk} has ₹${round2(Number(due)).toLocaleString('en-IN')} outstanding; ₹${round2(amount).toLocaleString('en-IN')} is more than that.`,
+      );
+    }
+    const line: RecordData = {
+      paid_on: new Date().toISOString(),
+      amount_inr: round2(amount),
+      mode,
+      reference,
+      recorded_by: user?.name ?? 'System',
+    };
+    const lines = Array.isArray(record.payments) ? (record.payments as RecordData[]) : [];
+    return this.updateRecordWithAutomation(config, { ...record, payments: [...lines, line] }, user);
   }
 
   async bulkImportRecords(
@@ -1853,6 +2091,15 @@ export class BranchDatabaseManager {
     user: DemoUser,
   ): Promise<{ imported: number; skipped: number; errors: string[] }> {
     this.assertRoleAllowed(config, user, 'can_create');
+    // Imported rows keep their states and post nothing (history), so they bypass the workflow
+    // and stock triggers: only an admin may import into a module that has either.
+    const hasProcess = Boolean(config.workflow) || config.automations.some((a) => a.kind === 'trigger');
+    if (hasProcess && !user.canConfigureSystem) {
+      throw new ConstraintError(
+        'import_admin',
+        `Only an admin can import into ${config.meta?.title ?? config.database.store}: imported rows skip its workflow and stock postings.`,
+      );
+    }
     const { branch, store, primary_key, secondary_keys } = config.database;
     const db = await this.openBranchDb(branch, store, primary_key, secondary_keys);
     const table = db.table(store);
@@ -1877,6 +2124,14 @@ export class BranchDatabaseManager {
         const gen = this.generateNextId(config, runningList);
         rec[primary_key] = gen || `IMP-${Date.now()}-${i + 1}`;
       }
+      if (runningList.some((r) => String(r[primary_key]) === String(rec[primary_key]))) {
+        skipped += 1;
+        errors.push(`Row ${i + 1}: ${String(rec[primary_key])} already exists; import never overwrites.`);
+        continue;
+      }
+      rec._posted_triggers = []; // history: nothing was posted to stock by this import
+      rec = normalizeMaterialLines(config, rec);
+      await this.fillLineAutoValues(config, rec); // blanks only: an imported invoice keeps its own tax rate
 
       if (config.workflow?.initial && !rec[config.workflow.state_field]) {
         rec[config.workflow.state_field] = config.workflow.initial;
@@ -1913,6 +2168,7 @@ export class BranchDatabaseManager {
 
       try {
         this.assertSecondaryKeysUnique(config, rec, runningList);
+        this.assertPatterns(config, rec);
         await this.assertConstraints(config, rec, user, 'create');
         this.syncSlaTimers(config, rec);
         await table.put(rec);
@@ -1944,11 +2200,14 @@ export class BranchDatabaseManager {
     const { branch, store, primary_key, secondary_keys } = config.database;
     const db = await this.openBranchDb(branch, store, primary_key, secondary_keys);
     const existing = (await db.table(store).get(primaryKeyValue)) as RecordData | undefined;
+    const ops = existing && allModules ? this.planReversal(config, existing, user) : [];
     if (existing) {
       this.assertTenantWriteAllowed(config, existing, user, 'delete');
-      if (allModules) await this.reversePostings(config, existing, allModules, user);
+      // e.g. a completed batch whose pieces were already sold can't be deleted: FG would go negative.
+      if (ops.length) await this.assertPostingsFit(ops, allModules!);
     }
     await db.table(store).delete(primaryKeyValue);
+    if (ops.length) await this.runPostings(ops, allModules!, user);
     this.emitTelemetry({
       type: 'WRITE_RECORD',
       branch,
@@ -2044,30 +2303,97 @@ export class BranchDatabaseManager {
     return true;
   }
 
-  /** Run a trigger once, or once per line when it declares for_each. */
-  private async runTrigger(
+  /** One posting per source: a for_each trigger posts once per line (line fields over the record). */
+  private expandOps(
     trigger: AutomationTrigger,
     record: RecordData,
+    tenant: TenantGuard | null,
+  ): PostingOp[] {
+    const rows = trigger.for_each ? record[trigger.for_each] : undefined;
+    if (!Array.isArray(rows)) return [{ trigger, source: record, tenant }];
+    return (rows as RecordData[]).map((row) => ({ trigger, source: { ...record, ...row }, tenant }));
+  }
+
+  /** The module and rows a trigger would change for this source record. */
+  private async resolveTargets(
+    trigger: AutomationTrigger,
+    source: RecordData,
+    allModules: OmdModuleRecord[],
+    tenant: TenantGuard | null,
+  ): Promise<{ config: OmdConfig | null; table: Table; rows: RecordData[] }> {
+    const targetMod = allModules.find((m) => {
+      const parsed = parseOmd(m.source);
+      return (
+        parsed.ok &&
+        parsed.config.database.branch === trigger.target_branch &&
+        parsed.config.database.store === trigger.target_store
+      );
+    });
+    const parsed = targetMod ? parseOmd(targetMod.source) : null;
+    const config = parsed?.ok ? parsed.config : null;
+    const pk = config?.database.primary_key ?? 'id';
+    const db = config
+      ? await this.openBranchDb(trigger.target_branch, trigger.target_store, pk, config.database.secondary_keys)
+      : await this.openBranchStoreForLookup(trigger.target_branch, trigger.target_store, pk);
+    const table = db.table(trigger.target_store);
+    const rows = ((await table.toArray()) as RecordData[]).filter(
+      (row) => this.isRowWithinTenant(tenant, row) && evaluateFilter(trigger.match_key, row, source),
+    );
+    return { config, table, rows };
+  }
+
+  /** by_value for one target row; target.<col> reads that row as it is before the change. */
+  private triggerValue(trigger: AutomationTrigger, source: RecordData, target: RecordData): unknown {
+    return evaluateExpression(trigger.by_value, source, source, undefined, { target });
+  }
+
+  /**
+   * Stock never goes below zero: every increment/decrement a save would post is added up per
+   * target row first, and the save is refused before anything is written.
+   */
+  private async assertPostingsFit(ops: PostingOp[], allModules: OmdModuleRecord[]): Promise<void> {
+    const net = new Map<string, { id: string; label: string; have: number; change: number }>();
+    for (const op of ops) {
+      const t = op.trigger;
+      if (t.action !== 'increment' && t.action !== 'decrement') continue;
+      const { config, rows } = await this.resolveTargets(t, op.source, allModules, op.tenant);
+      const pk = config?.database.primary_key ?? 'id';
+      const label = config?.schema.find((f) => f.name === t.target_field)?.label ?? t.target_field;
+      for (const row of rows) {
+        const by = Number(this.triggerValue(t, op.source, row));
+        if (!Number.isFinite(by)) continue;
+        const key = `${t.target_branch}/${t.target_store}/${String(row[pk])}/${t.target_field}`;
+        const entry = net.get(key) ?? {
+          id: String(row[pk]),
+          label,
+          have: Number(row[t.target_field] ?? 0) || 0,
+          change: 0,
+        };
+        entry.change += t.action === 'increment' ? by : -by;
+        net.set(key, entry);
+      }
+    }
+    for (const e of net.values()) {
+      if (e.change < 0 && e.have + e.change < -1e-9) {
+        throw new ConstraintError(
+          'below_zero',
+          `Not enough on ${e.id}: ${e.label} is ${round2(e.have)}, this needs ${round2(-e.change)}. Nothing was saved.`,
+        );
+      }
+    }
+  }
+
+  private async runPostings(
+    ops: PostingOp[],
     allModules: OmdModuleRecord[],
     user?: DemoUser,
-    tenant?: TenantGuard | null,
-  ): Promise<string | null> {
-    const rows = trigger.for_each ? record[trigger.for_each] : undefined;
-    if (!Array.isArray(rows)) {
-      return this.executeTrigger(trigger, record, allModules, user, tenant);
+  ): Promise<string[]> {
+    const out: string[] = [];
+    for (const op of ops) {
+      const summary = await this.executeTrigger(op.trigger, op.source, allModules, user, op.tenant);
+      if (summary) out.push(summary);
     }
-    const summaries: string[] = [];
-    for (const row of rows as RecordData[]) {
-      const summary = await this.executeTrigger(
-        trigger,
-        { ...record, ...row },
-        allModules,
-        user,
-        tenant,
-      );
-      if (summary) summaries.push(summary);
-    }
-    return summaries.length ? summaries.join('; ') : null;
+    return out;
   }
 
   private async executeTrigger(
@@ -2077,80 +2403,55 @@ export class BranchDatabaseManager {
     user?: DemoUser,
     tenant?: TenantGuard | null,
   ): Promise<string | null> {
-    const targetMod = allModules.find((m) => {
-      const parsed = parseOmd(m.source);
-      return (
-        parsed.ok &&
-        parsed.config.database.branch === trigger.target_branch &&
-        parsed.config.database.store === trigger.target_store
-      );
-    });
-    const targetConfig = targetMod ? parseOmd(targetMod.source) : null;
-    const targetPk =
-      targetConfig && targetConfig.ok ? targetConfig.config.database.primary_key : 'id';
-    const targetSks =
-      targetConfig && targetConfig.ok ? targetConfig.config.database.secondary_keys : undefined;
-
-    const targetDb = targetConfig?.ok
-      ? await this.openBranchDb(
-          trigger.target_branch,
-          trigger.target_store,
-          targetPk,
-          targetSks,
-        )
-      : await this.openBranchStoreForLookup(
-          trigger.target_branch,
-          trigger.target_store,
-          targetPk,
-        );
-    const table = targetDb.table(trigger.target_store);
-    const rows = (await table.toArray()) as RecordData[];
-    const matchedRows = rows.filter(
-      (row) =>
-        this.isRowWithinTenant(tenant ?? null, row) &&
-        evaluateFilter(trigger.match_key, row, sourceRecord),
+    const { config: targetConfig, table, rows: matchedRows } = await this.resolveTargets(
+      trigger,
+      sourceRecord,
+      allModules,
+      tenant ?? null,
     );
-
     if (matchedRows.length === 0) return null;
 
-    const byValRaw = evaluateExpression(trigger.by_value, sourceRecord, sourceRecord);
-    const byNum = Number(byValRaw);
-
+    let byValRaw: unknown = null;
     for (const targetRow of matchedRows) {
-      const updated: RecordData = { ...targetRow, updated_at: new Date().toISOString() };
-      const currentNum = Number(updated[trigger.target_field] ?? 0);
+      byValRaw = this.triggerValue(trigger, sourceRecord, targetRow);
+      const byNum = Number(byValRaw);
+      let updated: RecordData = { ...targetRow, updated_at: new Date().toISOString() };
+      const currentNum = Number(updated[trigger.target_field] ?? 0) || 0;
 
+      // No clamp at 0: assertPostingsFit refused any posting that would go below zero.
       if (trigger.action === 'increment' && Number.isFinite(byNum)) {
-        updated[trigger.target_field] = Math.round((currentNum + byNum) * 100) / 100;
+        updated[trigger.target_field] = round2(currentNum + byNum);
       } else if (trigger.action === 'decrement' && Number.isFinite(byNum)) {
-        updated[trigger.target_field] =
-          Math.round(Math.max(0, currentNum - byNum) * 100) / 100;
+        updated[trigger.target_field] = round2(currentNum - byNum);
       } else if (trigger.action === 'set') {
-        updated[trigger.target_field] = byValRaw;
+        updated[trigger.target_field] =
+          typeof byValRaw === 'number' ? Math.round(byValRaw * 10000) / 10000 : byValRaw;
       }
 
       if (trigger.target_store.includes('machines') && trigger.target_field === 'status') {
         const nowIso = new Date().toISOString();
+        const batch = String(sourceRecord.batch_id ?? '');
         if (byValRaw === 'Busy') {
           updated.in_operation_since = nowIso;
           updated.down_since = '';
-          updated.last_batch_summary = `${String(
-            sourceRecord.batch_id ?? '',
-          )} (${String(sourceRecord.material_sku ?? '')})`;
+          updated.last_batch_summary = `${batch} (${String(sourceRecord.material_sku ?? '')})`;
         } else if (byValRaw === 'Operational') {
           updated.in_operation_since = '';
-          updated.last_batch_summary = `Completed ${String(
-            sourceRecord.batch_id ?? '',
-          )}`;
+          updated.last_batch_summary = sourceRecord._deleted
+            ? `Freed: ${batch} was deleted`
+            : `Completed ${batch}`;
         }
       }
 
-      if (targetConfig && targetConfig.ok) {
-        for (const item of targetConfig.config.automations) {
+      if (targetConfig) {
+        // The changed row's own formulas and rules follow (stock value, stock status).
+        updated = computeRecordFields(targetConfig.schema, updated, targetConfig.sub_schemas);
+        for (const item of targetConfig.automations) {
           if (item.kind === 'rule' && item.on === 'before_save') {
             this.applyRuleIfMatched(item, updated);
           }
         }
+        updated = computeRecordFields(targetConfig.schema, updated, targetConfig.sub_schemas);
       }
 
       await table.put(updated);
@@ -2169,7 +2470,42 @@ export class BranchDatabaseManager {
   }
 }
 
-export const branchManager = new BranchDatabaseManager();
+/**
+ * Writes run one at a time. A double-click on Dispatch queues the second click behind the first,
+ * which then reads the stored status, finds the order already dispatched and is refused instead of
+ * posting the stock twice. The manager's own nested calls (recordPayment → update) run inside the
+ * job that holds the turn, so they never wait on themselves.
+ * shortcut: one tab only; two tabs saving in the same instant can still interleave. Move to
+ * navigator.locks if several people share one browser profile.
+ */
+const QUEUED_WRITES = new Set<PropertyKey>([
+  'createRecordWithAutomation',
+  'updateRecordWithAutomation',
+  'executeWorkflowTransition',
+  'recordPayment',
+  'markRecordPaid',
+  'advanceVendorWorkStage',
+  'deleteRecord',
+  'resolveGovernanceRequest',
+  'bulkImportRecords',
+]);
+
+function oneWriteAtATime(manager: BranchDatabaseManager): BranchDatabaseManager {
+  let tail: Promise<unknown> = Promise.resolve();
+  return new Proxy(manager, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (!QUEUED_WRITES.has(prop) || typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        const run = tail.then(() => value.apply(target, args));
+        tail = run.catch(() => undefined);
+        return run;
+      };
+    },
+  });
+}
+
+export const branchManager = oneWriteAtATime(new BranchDatabaseManager());
 
 export function summarizeSlaBreaches(
   config: OmdConfig,

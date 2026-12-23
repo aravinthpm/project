@@ -290,6 +290,10 @@ class ExprEvaluator {
       const key = ident.slice(5) as keyof DemoUser;
       return this.ctx.user[key] ?? null;
     }
+    // In a trigger's by_value, target.<col> is the row being changed (e.g. its stock before this receipt).
+    if (ident.startsWith('target.')) {
+      return this.ctx.lookups?.target?.[ident.slice(7)] ?? null;
+    }
     if (ident.startsWith('lookup.') && this.ctx.lookups) {
       const parts = ident.slice(7).split('.');
       const linkField = parts[0];
@@ -367,7 +371,7 @@ export function evaluateNumericFormula(
   const num = Number(raw);
   if (!Number.isFinite(num)) return null;
   const factor = Math.pow(10, precision);
-  return Math.round(num * factor) / factor;
+  return Math.round(num * factor) / factor || 0; // no "-0.00" when a balance nets to zero
 }
 
 export function evaluateFilter(
@@ -431,7 +435,11 @@ export function computeRecordFields(
   // Then compute parent schema fields (which may aggregate sub_schema tables!)
   for (const field of schema) {
     if (isComputedDbType(field.db_type) && field.formula) {
-      if (field.compute_when && !evaluateFilter(field.compute_when, next, next)) continue;
+      // Not computable (e.g. scrap before output is known, CGST on an inter-state sale): no value.
+      if (field.compute_when && !evaluateFilter(field.compute_when, next, next)) {
+        next[field.name] = null;
+        continue;
+      }
       const prec = field.db_type === 'computed_int' ? 0 : (field.precision ?? 2);
       const val = evaluateNumericFormula(field.formula, next, prec);
       next[field.name] = val;

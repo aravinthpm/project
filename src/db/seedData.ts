@@ -23,8 +23,8 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
   code: "BL"
   icon: "Factory"
   category: "Production"
-  schema_version: 5
-  description: "Time-stamped fastener batch logging with static spec snapshots, busy-machine lock & FG output sync"
+  schema_version: 6
+  description: "Time-stamped fastener batches: material issued by coil lot (heat no.), busy-machine lock & FG output sync"
 }
 
 @tenancy {
@@ -37,7 +37,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
   branch: "production_branch"
   store: "batch_logs"
   primary_key: "batch_id"
-  auto_id_format: "BTH-2026-{SEQ:4}"
+  auto_id_format: "BTH-{YYYY}-{SEQ:4}"
 }
 
 @access {
@@ -118,6 +118,7 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     precision: 3
     ui_input: "number_box"
     tier: "static"
+    readonly: true
     show_in_form: false
     show_in_table: true
   }
@@ -235,6 +236,21 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
       show_in_form: true
       show_in_table: true
     }
+    field "lot_po_id" {
+      label: "Coil Lot (PO)"
+      db_type: "foreign_key"
+      ui_input: "searchable_dropdown"
+      show_in_form: true
+      show_in_table: true
+    }
+    field "heat_lot_no" {
+      label: "Heat / Lot No."
+      db_type: "string"
+      ui_input: "text_box"
+      readonly: true
+      show_in_form: true
+      show_in_table: true
+    }
   }
 }
 
@@ -259,6 +275,17 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     filter: "available_stock_kg > 0"
     auto_fill {
       rate_inr: "cost_per_kg_inr"
+    }
+  }
+  link "materials.lot_po_id" {
+    target_branch: "po_branch"
+    target_store: "purchase_orders"
+    key_field: "po_id"
+    display_field: "heat_lot_no"
+    subtext_field: "supplier_name"
+    filter: "po_status == 'Received' && material_sku == this.material_sku"
+    auto_fill {
+      heat_lot_no: "heat_lot_no"
     }
   }
   link "fg_sku" {
@@ -294,6 +321,17 @@ export const DAILY_BATCH_LOG_OMD = `@meta {
     on: ["complete_batch", "accept_qc", "update"]
     when: "this.scrap_pct < 0"
     error_message: "Good output is more than the issued material can make at the standard weight per piece. Recount, or fix the FG standard."
+  }
+  rule "lot_matches_material" {
+    for_each: "materials"
+    when: "this.lot_po_id && lookup.lot_po_id.material_sku != this.material_sku"
+    error_message: "That coil lot (PO) is a delivery of a different raw material. Pick a lot of the same material."
+  }
+  rule "lot_required_to_complete" {
+    on: ["complete_batch", "accept_qc"]
+    for_each: "materials"
+    when: "!this.lot_po_id"
+    error_message: "Record the coil lot (PO / heat no.) on every material line before completing: it is how a complaint is traced back to the steel. Edit the batch in Daily Batch Log to add it."
   }
 }
 
@@ -597,8 +635,8 @@ export const RAW_MATERIALS_OMD = `@meta {
   code: "RM"
   icon: "Boxes"
   category: "Inventory"
-  schema_version: 3
-  description: "Static supplier/cost master specs (with old-record change history) + dynamic stock levels"
+  schema_version: 4
+  description: "Static supplier/cost master specs (with old-record change history), GST/HSN, and stock that only postings move"
 }
 
 @database {
@@ -655,8 +693,38 @@ export const RAW_MATERIALS_OMD = `@meta {
     show_in_form: true
     show_in_table: true
   }
+  field "supplier_state" {
+    label: "Supplier State"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["Maharashtra", "Gujarat", "Karnataka", "Telangana", "Andhra_Pradesh", "Tamil_Nadu", "Haryana", "Jharkhand", "Delhi", "Other_State"]
+    default: "Maharashtra"
+    show_in_form: true
+    show_in_table: false
+  }
+  field "hsn_code" {
+    label: "HSN Code"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    placeholder: "e.g., 7221"
+    pattern: "^[0-9]{4,8}$"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "gst_rate_pct" {
+    label: "GST Rate (%)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    default: 18
+    min: 0
+    show_in_form: true
+    show_in_table: true
+  }
   field "cost_per_kg_inr" {
-    label: "Cost / kg (₹)"
+    label: "Cost / kg (₹, moving avg)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -672,6 +740,7 @@ export const RAW_MATERIALS_OMD = `@meta {
     tier: "dynamic"
     min: 0
     required: true
+    posted_only: true
     alert_if: "available_stock_kg <= reorder_level_kg"
     show_in_form: true
     show_in_table: true
@@ -752,15 +821,15 @@ export const PURCHASE_ORDERS_OMD = `@meta {
   code: "PO"
   icon: "Truck"
   category: "Procurement"
-  schema_version: 2
-  description: "Raw material PO tracking with delivery delay alerts, payment timestamps & auto-restock"
+  schema_version: 3
+  description: "Raw material POs: delivery tracking, goods receipt with incoming QC and heat-lot capture, GST bill on accepted kg, part payments and moving-average cost"
 }
 
 @database {
   branch: "po_branch"
   store: "purchase_orders"
   primary_key: "po_id"
-  auto_id_format: "PO-2026-{SEQ:4}"
+  auto_id_format: "PO-{YYYY}-{SEQ:4}"
 }
 
 @access {
@@ -790,11 +859,49 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "supplier_name" {
-    label: "Supplier (Auto-Fill)"
+    label: "Supplier"
     db_type: "string"
     ui_input: "text_box"
     tier: "static"
     required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "supplier_state" {
+    label: "Supplier State"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["Maharashtra", "Gujarat", "Karnataka", "Telangana", "Andhra_Pradesh", "Tamil_Nadu", "Haryana", "Jharkhand", "Delhi", "Other_State"]
+    default: "Maharashtra"
+    show_in_form: true
+    show_in_table: false
+  }
+  field "supply_type" {
+    label: "Supply"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "dynamic"
+    options: ["Intra_State", "Inter_State"]
+    readonly: true
+    show_in_form: false
+    show_in_table: true
+  }
+  field "hsn_code" {
+    label: "HSN"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    readonly: true
+    show_in_form: false
+    show_in_table: true
+  }
+  field "gst_rate_pct" {
+    label: "GST %"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    readonly: true
     show_in_form: true
     show_in_table: true
   }
@@ -818,12 +925,12 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "po_total_inr" {
-    label: "PO Value (₹)"
+    label: "Order Value excl. GST (₹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
-    formula: "ordered_qty_kg * po_rate_inr"
     precision: 2
+    formula: "ordered_qty_kg * po_rate_inr"
     visible_to: ["admin", "owner"]
     show_in_form: true
     show_in_table: true
@@ -838,7 +945,7 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "received_qty_kg" {
-    label: "Received Qty (kg)"
+    label: "Received (kg)"
     db_type: "float"
     ui_input: "number_box"
     tier: "dynamic"
@@ -846,8 +953,177 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     show_in_form: false
     show_in_table: true
   }
+  field "accepted_qty_kg" {
+    label: "Accepted after QC (kg)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 0
+    show_in_form: false
+    show_in_table: true
+  }
+  field "rejected_qty_kg" {
+    label: "Rejected at Receipt (kg)"
+    db_type: "computed_float"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "received_qty_kg - accepted_qty_kg"
+    compute_when: "received_qty_kg > 0 && accepted_qty_kg >= 0"
+    alert_if: "> 0"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "rejection_note" {
+    label: "Rejection Reason"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    placeholder: "e.g., surface seams on 2 coils"
+    show_in_form: true
+    show_in_table: false
+  }
+  field "heat_lot_no" {
+    label: "Heat / Lot No."
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    placeholder: "From the coil tag"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "mtc_no" {
+    label: "Mill Test Cert No."
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    placeholder: "Can be added after receipt"
+    show_in_form: true
+    show_in_table: false
+  }
   field "received_at" {
     label: "Received At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "bill_taxable_inr" {
+    label: "Bill excl. GST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "accepted_qty_kg * po_rate_inr"
+    compute_when: "accepted_qty_kg > 0"
+    visible_to: ["admin", "owner"]
+    show_in_form: false
+    show_in_table: true
+  }
+  field "gst_inr" {
+    label: "Input GST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "bill_taxable_inr * gst_rate_pct / 100"
+    compute_when: "accepted_qty_kg > 0"
+    visible_to: ["admin", "owner"]
+    show_in_form: false
+    show_in_table: true
+  }
+  field "cgst_inr" {
+    label: "CGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "bill_taxable_inr * gst_rate_pct / 200"
+    compute_when: "accepted_qty_kg > 0 && supply_type == 'Intra_State'"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "sgst_inr" {
+    label: "SGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "gst_inr - cgst_inr"
+    compute_when: "accepted_qty_kg > 0 && supply_type == 'Intra_State'"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "igst_inr" {
+    label: "IGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "bill_taxable_inr * gst_rate_pct / 100"
+    compute_when: "accepted_qty_kg > 0 && supply_type == 'Inter_State'"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "bill_total_inr" {
+    label: "Bill Total incl. GST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "bill_taxable_inr + gst_inr"
+    compute_when: "accepted_qty_kg > 0"
+    visible_to: ["admin", "owner"]
+    show_in_form: false
+    show_in_table: true
+  }
+  field "debit_note_inr" {
+    label: "Debit Note for Rejects (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "rejected_qty_kg * po_rate_inr * (1 + gst_rate_pct / 100)"
+    compute_when: "rejected_qty_kg > 0"
+    visible_to: ["admin", "owner"]
+    show_in_form: false
+    show_in_table: true
+  }
+  field "amount_paid_inr" {
+    label: "Paid (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "SUM(payments.amount_inr)"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "balance_due_inr" {
+    label: "Balance Due (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "bill_total_inr - amount_paid_inr"
+    compute_when: "accepted_qty_kg > 0"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "payment_status" {
+    label: "Payment Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Unpaid", "Partial", "Paid"]
+    default: "Unpaid"
+    readonly: true
+    show_in_form: false
+    show_in_table: true
+  }
+  field "paid_at" {
+    label: "Fully Paid At"
     db_type: "datetime"
     ui_input: "datetime_picker"
     tier: "dynamic"
@@ -864,23 +1140,49 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     show_in_form: true
     show_in_table: true
   }
-  field "payment_status" {
-    label: "Payment Status"
-    db_type: "enum"
-    ui_input: "segmented_buttons"
-    tier: "dynamic"
-    options: ["Unpaid", "Partial", "Paid"]
-    default: "Unpaid"
-    show_in_form: true
-    show_in_table: true
-  }
-  field "paid_at" {
-    label: "Paid Timestamp"
-    db_type: "datetime"
-    ui_input: "datetime_picker"
-    tier: "dynamic"
-    show_in_form: false
-    show_in_table: true
+}
+
+@sub_schema {
+  table "payments" {
+    label: "Payments"
+    field "paid_on" {
+      label: "Paid On"
+      db_type: "datetime"
+      ui_input: "datetime_picker"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "amount_inr" {
+      label: "Amount (₹)"
+      db_type: "currency"
+      ui_input: "currency_box"
+      min: 0.01
+      show_in_form: false
+      show_in_table: true
+    }
+    field "mode" {
+      label: "Mode"
+      db_type: "enum"
+      ui_input: "dropdown"
+      options: ["Bank", "UPI", "Cash", "Cheque"]
+      default: "Bank"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "reference" {
+      label: "UTR / Cheque No."
+      db_type: "string"
+      ui_input: "text_box"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "recorded_by" {
+      label: "Recorded By"
+      db_type: "string"
+      ui_input: "text_box"
+      show_in_form: false
+      show_in_table: true
+    }
   }
 }
 
@@ -893,16 +1195,29 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     subtext_field: "supplier_name"
     auto_fill {
       supplier_name: "supplier_name"
+      supplier_state: "supplier_state"
       po_rate_inr: "cost_per_kg_inr"
+      hsn_code: "hsn_code"
+      gst_rate_pct: "gst_rate_pct"
     }
   }
 }
 
 @constraints {
+  rule "gst_rate_set" {
+    on: ["create"]
+    when: "!(this.gst_rate_pct >= 0)"
+    error_message: "Set the GST rate (and HSN) on the raw material master before raising a PO for it."
+  }
   rule "over_receipt_tolerance" {
     on: ["receive_po"]
     when: "this.received_qty_kg > this.ordered_qty_kg * 1.1"
     error_message: "Received more than 10% over the PO quantity. Amend the PO before booking the excess."
+  }
+  rule "accepted_within_received" {
+    on: ["receive_po"]
+    when: "this.accepted_qty_kg > this.received_qty_kg"
+    error_message: "Accepted kg can't be more than the kg received."
   }
 }
 
@@ -910,6 +1225,7 @@ export const PURCHASE_ORDERS_OMD = `@meta {
   state_field: "po_status"
   initial: "Ordered"
   lock_editing_in: ["Received"]
+  editable_when_locked: ["payments", "mtc_no", "rejection_note"]
   transition "mark_in_transit" {
     from: ["Ordered", "Delayed"]
     to: "In_Transit"
@@ -927,11 +1243,21 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     to: "Received"
     label: "Receive & Restock"
     allowed_roles: ["admin", "owner", "floor_supervisor"]
-    requires: ["received_qty_kg"]
+    requires: ["received_qty_kg", "accepted_qty_kg", "heat_lot_no"]
   }
 }
 
 @automation {
+  trigger "revalue_material" {
+    on: "state_changed"
+    when: "this.po_status == 'Received' && this.accepted_qty_kg > 0"
+    target_branch: "inventory_branch"
+    target_store: "raw_materials"
+    match_key: "sku_code == this.material_sku"
+    action: "set"
+    target_field: "cost_per_kg_inr"
+    by_value: "(target.available_stock_kg * target.cost_per_kg_inr + this.accepted_qty_kg * this.po_rate_inr) / (target.available_stock_kg + this.accepted_qty_kg)"
+  }
   trigger "restock_raw_material" {
     on: "state_changed"
     when: "this.po_status == 'Received'"
@@ -940,7 +1266,37 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     match_key: "sku_code == this.material_sku"
     action: "increment"
     target_field: "available_stock_kg"
-    by_value: "this.received_qty_kg"
+    by_value: "this.accepted_qty_kg"
+  }
+  rule "intra_state_supply" {
+    on: "before_save"
+    when: "this.supplier_state == 'Maharashtra'"
+    set_field: "supply_type"
+    to_value: "Intra_State"
+  }
+  rule "inter_state_supply" {
+    on: "before_save"
+    when: "this.supplier_state != 'Maharashtra'"
+    set_field: "supply_type"
+    to_value: "Inter_State"
+  }
+  rule "payment_paid" {
+    on: "before_save"
+    when: "this.balance_due_inr <= 0 && (this.amount_paid_inr > 0)"
+    set_field: "payment_status"
+    to_value: "Paid"
+  }
+  rule "payment_partial" {
+    on: "before_save"
+    when: "this.amount_paid_inr > 0 && this.balance_due_inr > 0"
+    set_field: "payment_status"
+    to_value: "Partial"
+  }
+  rule "payment_unpaid" {
+    on: "before_save"
+    when: "!(this.amount_paid_inr > 0)"
+    set_field: "payment_status"
+    to_value: "Unpaid"
   }
 }
 
@@ -949,14 +1305,14 @@ export const PURCHASE_ORDERS_OMD = `@meta {
     aggregate: "COUNT(po_id)"
     filter: "po_status != 'Received'"
   }
-  kpi "Unpaid PO Value" {
-    aggregate: "SUM(po_total_inr)"
+  kpi "Payables Due" {
+    aggregate: "SUM(balance_due_inr)"
     unit: "₹"
-    filter: "payment_status != 'Paid'"
+    filter: "balance_due_inr > 0"
   }
-  kpi "Delayed Deliveries" {
-    aggregate: "COUNT(po_id)"
-    filter: "po_status == 'Delayed'"
+  kpi "Rejected at Receipt" {
+    aggregate: "SUM(rejected_qty_kg)"
+    unit: "kg"
   }
   default_sort: "po_id desc"
   exports: ["csv", "json", "tally_xml"]
@@ -967,8 +1323,8 @@ export const FINISHED_GOODS_OMD = `@meta {
   code: "FG"
   icon: "PackageCheck"
   category: "Inventory"
-  schema_version: 2
-  description: "Finished fastener inventory credited by batch completion and debited by sales dispatches"
+  schema_version: 3
+  description: "Finished fastener inventory: credited by batch completion, debited by dispatch, held separately while at a vendor"
 }
 
 @database {
@@ -1032,6 +1388,26 @@ export const FINISHED_GOODS_OMD = `@meta {
     show_in_form: true
     show_in_table: true
   }
+  field "hsn_code" {
+    label: "HSN Code"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    placeholder: "e.g., 7318"
+    pattern: "^[0-9]{4,8}$"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "gst_rate_pct" {
+    label: "GST Rate (%)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    default: 18
+    min: 0
+    show_in_form: true
+    show_in_table: true
+  }
   field "available_pcs" {
     label: "Ready Stock (pcs)"
     db_type: "integer"
@@ -1039,8 +1415,19 @@ export const FINISHED_GOODS_OMD = `@meta {
     tier: "dynamic"
     min: 0
     default: 0
+    posted_only: true
     alert_if: "< 1000"
     show_in_form: true
+    show_in_table: true
+  }
+  field "at_vendor_pcs" {
+    label: "At Vendors (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    default: 0
+    readonly: true
+    show_in_form: false
     show_in_table: true
   }
   field "fg_valuation_inr" {
@@ -1065,6 +1452,10 @@ export const FINISHED_GOODS_OMD = `@meta {
     aggregate: "SUM(fg_valuation_inr)"
     unit: "₹"
   }
+  kpi "Out at Vendors" {
+    aggregate: "SUM(at_vendor_pcs)"
+    unit: "pcs"
+  }
   default_sort: "fg_sku asc"
   exports: ["csv", "json"]
 }`;
@@ -1074,8 +1465,8 @@ export const OUTLET_SALES_OMD = `@meta {
   code: "SL"
   icon: "ShoppingBag"
   category: "Sales & CA"
-  schema_version: 2
-  description: "Outlet & bulk orders with strict tenant isolation, FG auto-deduction, payment timestamps & Tally XML"
+  schema_version: 3
+  description: "Outlet & bulk orders: GST invoice (CGST/SGST or IGST), e-way bill, lot shipped, part payments and credit notes"
 }
 
 @tenancy {
@@ -1088,7 +1479,7 @@ export const OUTLET_SALES_OMD = `@meta {
   branch: "sales_branch"
   store: "outlet_orders"
   primary_key: "order_id"
-  auto_id_format: "INV-2026-{SEQ:4}"
+  auto_id_format: "INV-{YYYY}-{SEQ:4}"
 }
 
 @access {
@@ -1142,8 +1533,48 @@ export const OUTLET_SALES_OMD = `@meta {
     db_type: "string"
     ui_input: "text_box"
     tier: "static"
-    suggest_from_history: true
     required: true
+    suggest_from_history: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "customer_gstin" {
+    label: "Customer GSTIN"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    placeholder: "27ABCDE1234F1Z5"
+    pattern: "^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$"
+    show_in_form: true
+    show_in_table: false
+  }
+  field "place_of_supply" {
+    label: "Place of Supply"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["Maharashtra", "Gujarat", "Karnataka", "Telangana", "Andhra_Pradesh", "Tamil_Nadu", "Haryana", "Jharkhand", "Delhi", "Other_State"]
+    default: "Maharashtra"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "supply_type" {
+    label: "Supply"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "dynamic"
+    options: ["Intra_State", "Inter_State"]
+    readonly: true
+    show_in_form: false
+    show_in_table: true
+  }
+  field "batch_ref" {
+    label: "Batch / Lot Shipped"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    placeholder: "Needed for bulk orders"
     show_in_form: true
     show_in_table: true
   }
@@ -1152,14 +1583,14 @@ export const OUTLET_SALES_OMD = `@meta {
     db_type: "integer"
     ui_input: "number_box"
     tier: "dynamic"
-    min: 1
     default: 500
+    min: 1
     required: true
     show_in_form: true
     show_in_table: true
   }
   field "unit_price_inr" {
-    label: "Price / pc (₹)"
+    label: "Price / pc excl. GST (₹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -1168,14 +1599,135 @@ export const OUTLET_SALES_OMD = `@meta {
     show_in_form: true
     show_in_table: true
   }
-  field "order_total_inr" {
-    label: "Order Total (₹)"
+  field "hsn_code" {
+    label: "HSN"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    readonly: true
+    show_in_form: false
+    show_in_table: true
+  }
+  field "gst_rate_pct" {
+    label: "GST %"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    readonly: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "taxable_value_inr" {
+    label: "Taxable Value (₹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
-    formula: "qty_pcs * unit_price_inr"
     precision: 2
+    formula: "qty_pcs * unit_price_inr"
     show_in_form: true
+    show_in_table: true
+  }
+  field "gst_inr" {
+    label: "GST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "taxable_value_inr * gst_rate_pct / 100"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "cgst_inr" {
+    label: "CGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "taxable_value_inr * gst_rate_pct / 200"
+    compute_when: "supply_type == 'Intra_State'"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "sgst_inr" {
+    label: "SGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "gst_inr - cgst_inr"
+    compute_when: "supply_type == 'Intra_State'"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "igst_inr" {
+    label: "IGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "taxable_value_inr * gst_rate_pct / 100"
+    compute_when: "supply_type == 'Inter_State'"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "order_total_inr" {
+    label: "Invoice Total incl. GST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "taxable_value_inr + gst_inr"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "eway_bill_no" {
+    label: "E-way Bill No."
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    placeholder: "12 digits, needed above ₹50,000"
+    pattern: "^[0-9]{12}$"
+    show_in_form: true
+    show_in_table: false
+  }
+  field "amount_paid_inr" {
+    label: "Paid (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "SUM(payments.amount_inr)"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "credited_inr" {
+    label: "Credit Notes (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "dynamic"
+    default: 0
+    readonly: true
+    show_in_form: false
+    show_in_table: true
+  }
+  field "returned_pcs" {
+    label: "Returned (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    default: 0
+    readonly: true
+    show_in_form: false
+    show_in_table: false
+  }
+  field "balance_due_inr" {
+    label: "Balance Due (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "order_total_inr - amount_paid_inr - credited_inr"
+    show_in_form: false
     show_in_table: true
   }
   field "payment_status" {
@@ -1185,11 +1737,28 @@ export const OUTLET_SALES_OMD = `@meta {
     tier: "dynamic"
     options: ["Unpaid", "Partial", "Paid"]
     default: "Unpaid"
-    show_in_form: true
+    readonly: true
+    show_in_form: false
     show_in_table: true
   }
   field "paid_at" {
-    label: "Paid At"
+    label: "Fully Paid At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "dispatched_at" {
+    label: "Dispatched At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: false
+  }
+  field "invoiced_at" {
+    label: "Invoiced At"
     db_type: "datetime"
     ui_input: "datetime_picker"
     tier: "dynamic"
@@ -1208,6 +1777,50 @@ export const OUTLET_SALES_OMD = `@meta {
   }
 }
 
+@sub_schema {
+  table "payments" {
+    label: "Payments"
+    field "paid_on" {
+      label: "Paid On"
+      db_type: "datetime"
+      ui_input: "datetime_picker"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "amount_inr" {
+      label: "Amount (₹)"
+      db_type: "currency"
+      ui_input: "currency_box"
+      min: 0.01
+      show_in_form: false
+      show_in_table: true
+    }
+    field "mode" {
+      label: "Mode"
+      db_type: "enum"
+      ui_input: "dropdown"
+      options: ["Bank", "UPI", "Cash", "Cheque"]
+      default: "Bank"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "reference" {
+      label: "UTR / Cheque No."
+      db_type: "string"
+      ui_input: "text_box"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "recorded_by" {
+      label: "Recorded By"
+      db_type: "string"
+      ui_input: "text_box"
+      show_in_form: false
+      show_in_table: true
+    }
+  }
+}
+
 @correlations {
   link "fg_sku" {
     target_branch: "fg_branch"
@@ -1218,7 +1831,17 @@ export const OUTLET_SALES_OMD = `@meta {
     filter: "available_pcs > 0"
     auto_fill {
       unit_price_inr: "unit_selling_price_inr"
+      hsn_code: "hsn_code"
+      gst_rate_pct: "gst_rate_pct"
     }
+  }
+  link "batch_ref" {
+    target_branch: "production_branch"
+    target_store: "batch_logs"
+    key_field: "batch_id"
+    display_field: "batch_id"
+    subtext_field: "good_output_pcs"
+    filter: "status == 'Completed' && fg_sku == this.fg_sku"
   }
 }
 
@@ -1228,12 +1851,32 @@ export const OUTLET_SALES_OMD = `@meta {
     when: "this.qty_pcs > lookup.fg_sku.available_pcs"
     error_message: "Insufficient finished goods stock for this order."
   }
+  rule "gst_rate_set" {
+    on: ["create"]
+    when: "!(this.gst_rate_pct >= 0)"
+    error_message: "Set the GST rate (and HSN) on the finished good before invoicing it."
+  }
+  rule "eway_bill_needed" {
+    on: ["dispatch_order"]
+    when: "this.order_total_inr > 50000 && !this.eway_bill_no"
+    error_message: "Goods worth more than ₹50,000 need an e-way bill. Enter its 12-digit number on the order, then dispatch."
+  }
+  rule "bulk_needs_batch" {
+    on: ["dispatch_order"]
+    when: "this.order_type == 'Bulk_Order' && !this.batch_ref"
+    error_message: "Bulk orders ship with their batch (lot) number so a complaint can be traced. Pick the batch on the order, then dispatch."
+  }
+  rule "batch_matches_item" {
+    when: "this.batch_ref && lookup.batch_ref.fg_sku != this.fg_sku"
+    error_message: "That batch made a different product. Pick a batch of this finished good."
+  }
 }
 
 @workflow {
   state_field: "status"
   initial: "Draft"
   lock_editing_in: ["Invoiced"]
+  editable_when_locked: ["payments"]
   transition "dispatch_order" {
     from: "Draft"
     to: "Dispatched"
@@ -1259,6 +1902,36 @@ export const OUTLET_SALES_OMD = `@meta {
     target_field: "available_pcs"
     by_value: "this.qty_pcs"
   }
+  rule "intra_state_supply" {
+    on: "before_save"
+    when: "this.place_of_supply == 'Maharashtra'"
+    set_field: "supply_type"
+    to_value: "Intra_State"
+  }
+  rule "inter_state_supply" {
+    on: "before_save"
+    when: "this.place_of_supply != 'Maharashtra'"
+    set_field: "supply_type"
+    to_value: "Inter_State"
+  }
+  rule "payment_paid" {
+    on: "before_save"
+    when: "this.balance_due_inr <= 0 && (this.amount_paid_inr > 0 || this.credited_inr > 0)"
+    set_field: "payment_status"
+    to_value: "Paid"
+  }
+  rule "payment_partial" {
+    on: "before_save"
+    when: "this.amount_paid_inr > 0 && this.balance_due_inr > 0"
+    set_field: "payment_status"
+    to_value: "Partial"
+  }
+  rule "payment_unpaid" {
+    on: "before_save"
+    when: "!(this.amount_paid_inr > 0 || this.credited_inr > 0)"
+    set_field: "payment_status"
+    to_value: "Unpaid"
+  }
 }
 
 @governance {
@@ -1268,18 +1941,18 @@ export const OUTLET_SALES_OMD = `@meta {
 }
 
 @views {
-  kpi "Total Sales Revenue" {
-    aggregate: "SUM(order_total_inr)"
+  kpi "Sales excl. GST" {
+    aggregate: "SUM(taxable_value_inr)"
     unit: "₹"
   }
-  kpi "Unpaid Receivables" {
-    aggregate: "SUM(order_total_inr)"
+  kpi "Receivables Due" {
+    aggregate: "SUM(balance_due_inr)"
     unit: "₹"
-    filter: "payment_status != 'Paid'"
+    filter: "balance_due_inr > 0 && status != 'Draft'"
   }
-  kpi "Bulk Orders" {
-    aggregate: "COUNT(order_id)"
-    filter: "order_type == 'Bulk_Order'"
+  kpi "Output GST" {
+    aggregate: "SUM(gst_inr)"
+    unit: "₹"
   }
   default_sort: "order_id desc"
   exports: ["csv", "json", "tally_xml"]
@@ -1290,7 +1963,7 @@ export const EXPENSES_OMD = `@meta {
   code: "EX"
   icon: "Wallet"
   category: "Finance"
-  schema_version: 1
+  schema_version: 2
   description: "Electricity bills, maintenance costs, rent & wages with payment status and paid timestamps"
 }
 
@@ -1304,7 +1977,7 @@ export const EXPENSES_OMD = `@meta {
   branch: "expense_branch"
   store: "expenses"
   primary_key: "expense_id"
-  auto_id_format: "EXP-2026-{SEQ:4}"
+  auto_id_format: "EXP-{YYYY}-{SEQ:4}"
 }
 
 @access {
@@ -1364,23 +2037,109 @@ export const EXPENSES_OMD = `@meta {
     show_in_form: true
     show_in_table: true
   }
+  field "amount_paid_inr" {
+    label: "Paid (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "SUM(payments.amount_inr)"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "balance_due_inr" {
+    label: "Balance Due (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "amount_inr - amount_paid_inr"
+    show_in_form: false
+    show_in_table: true
+  }
   field "payment_status" {
     label: "Payment Status"
     db_type: "enum"
     ui_input: "segmented_buttons"
     tier: "dynamic"
-    options: ["Unpaid", "Paid"]
+    options: ["Unpaid", "Partial", "Paid"]
     default: "Unpaid"
-    show_in_form: true
+    readonly: true
+    show_in_form: false
     show_in_table: true
   }
   field "paid_at" {
-    label: "Paid At"
+    label: "Fully Paid At"
     db_type: "datetime"
     ui_input: "datetime_picker"
     tier: "dynamic"
     show_in_form: false
     show_in_table: true
+  }
+}
+
+@sub_schema {
+  table "payments" {
+    label: "Payments"
+    field "paid_on" {
+      label: "Paid On"
+      db_type: "datetime"
+      ui_input: "datetime_picker"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "amount_inr" {
+      label: "Amount (₹)"
+      db_type: "currency"
+      ui_input: "currency_box"
+      min: 0.01
+      show_in_form: false
+      show_in_table: true
+    }
+    field "mode" {
+      label: "Mode"
+      db_type: "enum"
+      ui_input: "dropdown"
+      options: ["Bank", "UPI", "Cash", "Cheque"]
+      default: "Bank"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "reference" {
+      label: "UTR / Cheque No."
+      db_type: "string"
+      ui_input: "text_box"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "recorded_by" {
+      label: "Recorded By"
+      db_type: "string"
+      ui_input: "text_box"
+      show_in_form: false
+      show_in_table: true
+    }
+  }
+}
+
+@automation {
+  rule "payment_paid" {
+    on: "before_save"
+    when: "this.balance_due_inr <= 0 && (this.amount_paid_inr > 0)"
+    set_field: "payment_status"
+    to_value: "Paid"
+  }
+  rule "payment_partial" {
+    on: "before_save"
+    when: "this.amount_paid_inr > 0 && this.balance_due_inr > 0"
+    set_field: "payment_status"
+    to_value: "Partial"
+  }
+  rule "payment_unpaid" {
+    on: "before_save"
+    when: "!(this.amount_paid_inr > 0)"
+    set_field: "payment_status"
+    to_value: "Unpaid"
   }
 }
 
@@ -1390,9 +2149,9 @@ export const EXPENSES_OMD = `@meta {
     unit: "₹"
   }
   kpi "Unpaid Bills" {
-    aggregate: "SUM(amount_inr)"
+    aggregate: "SUM(balance_due_inr)"
     unit: "₹"
-    filter: "payment_status == 'Unpaid'"
+    filter: "balance_due_inr > 0"
   }
   default_sort: "expense_id desc"
   exports: ["csv", "json", "tally_xml"]
@@ -1528,8 +2287,8 @@ export const VENDOR_WORKS_OMD = `@meta {
   code: "VW"
   icon: "GitFork"
   category: "External Process"
-  schema_version: 1
-  description: "Leg-by-leg outsourced coating & testing tracking (from place -> next place) with turnaround & delay analysis"
+  schema_version: 2
+  description: "Leg-by-leg outsourced work: pieces leave FG stock while at a vendor and come back only as returned, with turnaround & delay analysis"
 }
 
 @tenancy {
@@ -1542,7 +2301,7 @@ export const VENDOR_WORKS_OMD = `@meta {
   branch: "vendor_works_branch"
   store: "vendor_works"
   primary_key: "work_id"
-  auto_id_format: "VW-2026-{SEQ:4}"
+  auto_id_format: "VW-{YYYY}-{SEQ:4}"
 }
 
 @access {
@@ -1578,6 +2337,44 @@ export const VENDOR_WORKS_OMD = `@meta {
     ui_input: "searchable_dropdown"
     tier: "dynamic"
     required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "fg_sku" {
+    label: "Finished Good"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    readonly: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "origin_batch_status" {
+    label: "Batch Status at Dispatch"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    readonly: true
+    show_in_form: false
+    show_in_table: false
+  }
+  field "from_type" {
+    label: "Pieces Come From"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Plant", "Vendor"]
+    default: "Plant"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "prev_work_id" {
+    label: "From Leg (vendor holding them)"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    visible_when: "from_type == 'Vendor'"
     show_in_form: true
     show_in_table: true
   }
@@ -1654,13 +2451,34 @@ export const VENDOR_WORKS_OMD = `@meta {
     show_in_table: true
   }
   field "qty_returned_pcs" {
-    label: "Qty Returned (pcs)"
+    label: "Qty Back In-House (pcs)"
     db_type: "integer"
     ui_input: "number_box"
     tier: "dynamic"
     min: 0
     default: 0
-    show_in_form: true
+    show_in_form: false
+    show_in_table: true
+  }
+  field "qty_forwarded_pcs" {
+    label: "Sent On to Next Vendor (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    default: 0
+    readonly: true
+    show_in_form: false
+    show_in_table: true
+  }
+  field "shortfall_pcs" {
+    label: "Lost / Rejected at Vendor (pcs)"
+    db_type: "computed_int"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    formula: "qty_sent_pcs - qty_returned_pcs - qty_forwarded_pcs"
+    compute_when: "status == 'Returned'"
+    alert_if: "> 0"
+    show_in_form: false
     show_in_table: true
   }
   field "dispatched_at" {
@@ -1737,12 +2555,35 @@ export const VENDOR_WORKS_OMD = `@meta {
 }
 
 @correlations {
+  link "prev_work_id" {
+    target_branch: "vendor_works_branch"
+    target_store: "vendor_works"
+    key_field: "work_id"
+    display_field: "to_place"
+    subtext_field: "qty_sent_pcs"
+    filter: "status != 'Returned' && batch_ref == this.batch_ref"
+    auto_fill {
+      fg_sku: "fg_sku"
+      origin_batch_status: "origin_batch_status"
+    }
+  }
   link "batch_ref" {
     target_branch: "production_branch"
     target_store: "batch_logs"
     key_field: "batch_id"
     display_field: "batch_id"
     subtext_field: "status"
+    auto_fill {
+      fg_sku: "fg_sku"
+      origin_batch_status: "status"
+    }
+  }
+  link "fg_sku" {
+    target_branch: "fg_branch"
+    target_store: "finished_goods"
+    key_field: "fg_sku"
+    display_field: "item_name"
+    subtext_field: "available_pcs"
   }
   link "vendor_code" {
     target_branch: "vendor_directory_branch"
@@ -1757,6 +2598,125 @@ export const VENDOR_WORKS_OMD = `@meta {
   }
 }
 
+@constraints {
+  rule "vendor_leg_needs_source" {
+    on: ["create"]
+    when: "this.from_type == 'Vendor' && !this.prev_work_id"
+    error_message: "Pick the leg the pieces are coming from (the vendor that has them now)."
+  }
+  rule "source_leg_still_out" {
+    on: ["create"]
+    when: "this.from_type == 'Vendor' && lookup.prev_work_id.status == 'Returned'"
+    error_message: "That leg is already back in-house. Send the pieces from the plant instead."
+  }
+  rule "forward_within_source" {
+    on: ["create"]
+    when: "this.from_type == 'Vendor' && this.qty_sent_pcs > lookup.prev_work_id.qty_sent_pcs - lookup.prev_work_id.qty_forwarded_pcs"
+    error_message: "More pieces than are still at that vendor."
+  }
+  rule "send_within_fg_stock" {
+    on: ["create"]
+    when: "this.from_type == 'Plant' && this.origin_batch_status == 'Completed' && this.qty_sent_pcs > lookup.fg_sku.available_pcs"
+    error_message: "Not enough of this finished good in stock to send out."
+  }
+  rule "return_within_custody" {
+    on: ["mark_returned"]
+    when: "this.qty_returned_pcs + this.qty_forwarded_pcs > this.qty_sent_pcs"
+    error_message: "More pieces back than were with this vendor (sent minus sent on)."
+  }
+}
+
+@workflow {
+  state_field: "status"
+  initial: "Dispatched"
+  lock_editing_in: ["Returned"]
+  editable_when_locked: ["last_update_note", "last_channel", "vendor_cost_inr", "completed_at", "actual_hours"]
+  transition "vendor_received" {
+    from: ["Dispatched", "Delayed_Issue"]
+    to: "Vendor_Received"
+    label: "Vendor Received"
+    allowed_roles: ["admin", "owner", "floor_supervisor"]
+  }
+  transition "in_process" {
+    from: ["Dispatched", "Vendor_Received", "Ready_For_Pickup", "Delayed_Issue"]
+    to: "In_Process"
+    label: "In Process"
+    allowed_roles: ["admin", "owner", "floor_supervisor"]
+  }
+  transition "ready_for_pickup" {
+    from: ["Dispatched", "Vendor_Received", "In_Process", "Delayed_Issue"]
+    to: "Ready_For_Pickup"
+    label: "Ready for Pickup"
+    allowed_roles: ["admin", "owner", "floor_supervisor"]
+  }
+  transition "flag_issue" {
+    from: ["Dispatched", "Vendor_Received", "In_Process", "Ready_For_Pickup"]
+    to: "Delayed_Issue"
+    label: "Flag Delay / Defect"
+    allowed_roles: ["admin", "owner", "floor_supervisor"]
+  }
+  transition "mark_returned" {
+    from: ["Dispatched", "Vendor_Received", "In_Process", "Ready_For_Pickup", "Delayed_Issue"]
+    to: "Returned"
+    label: "Mark Returned"
+    allowed_roles: ["admin", "owner", "floor_supervisor"]
+    requires: ["qty_returned_pcs"]
+  }
+}
+
+@automation {
+  trigger "take_fg_out" {
+    on: "record_created"
+    when: "this.from_type == 'Plant' && this.origin_batch_status == 'Completed'"
+    target_branch: "fg_branch"
+    target_store: "finished_goods"
+    match_key: "fg_sku == this.fg_sku"
+    action: "decrement"
+    target_field: "available_pcs"
+    by_value: "this.qty_sent_pcs"
+  }
+  trigger "count_at_vendor" {
+    on: "record_created"
+    when: "this.from_type == 'Plant' && this.origin_batch_status == 'Completed'"
+    target_branch: "fg_branch"
+    target_store: "finished_goods"
+    match_key: "fg_sku == this.fg_sku"
+    action: "increment"
+    target_field: "at_vendor_pcs"
+    by_value: "this.qty_sent_pcs"
+  }
+  trigger "forward_from_source" {
+    on: "record_created"
+    when: "this.from_type == 'Vendor'"
+    target_branch: "vendor_works_branch"
+    target_store: "vendor_works"
+    match_key: "work_id == this.prev_work_id"
+    action: "increment"
+    target_field: "qty_forwarded_pcs"
+    by_value: "this.qty_sent_pcs"
+  }
+  trigger "return_fg" {
+    on: "state_changed"
+    when: "this.status == 'Returned' && this.origin_batch_status == 'Completed'"
+    target_branch: "fg_branch"
+    target_store: "finished_goods"
+    match_key: "fg_sku == this.fg_sku"
+    action: "increment"
+    target_field: "available_pcs"
+    by_value: "this.qty_returned_pcs"
+  }
+  trigger "clear_at_vendor" {
+    on: "state_changed"
+    when: "this.status == 'Returned' && this.origin_batch_status == 'Completed'"
+    target_branch: "fg_branch"
+    target_store: "finished_goods"
+    match_key: "fg_sku == this.fg_sku"
+    action: "decrement"
+    target_field: "at_vendor_pcs"
+    by_value: "this.qty_sent_pcs - this.qty_forwarded_pcs"
+  }
+}
+
 @views {
   kpi "Outside Jobs Active" {
     aggregate: "COUNT(work_id)"
@@ -1767,6 +2727,10 @@ export const VENDOR_WORKS_OMD = `@meta {
     aggregate: "COUNT(work_id)"
     filter: "status == 'Delayed_Issue'"
     unit: "alerts"
+  }
+  kpi "Lost at Vendors" {
+    aggregate: "SUM(shortfall_pcs)"
+    unit: "pcs"
   }
   kpi "Average Turnaround" {
     aggregate: "AVG(actual_hours)"
@@ -1800,7 +2764,7 @@ export const CL_BATCH_LOG_OMD = `@meta {
   branch: "cl_production_branch"
   store: "batch_logs"
   primary_key: "batch_id"
-  auto_id_format: "CLB-2026-{SEQ:4}"
+  auto_id_format: "CLB-{YYYY}-{SEQ:4}"
 }
 
 @access {
@@ -1881,6 +2845,7 @@ export const CL_BATCH_LOG_OMD = `@meta {
     precision: 3
     ui_input: "number_box"
     tier: "static"
+    readonly: true
     show_in_form: false
     show_in_table: true
   }
@@ -2240,7 +3205,7 @@ export const CL_RAW_MATERIALS_OMD = `@meta {
   code: "RM"
   icon: "Boxes"
   category: "Inventory"
-  schema_version: 1
+  schema_version: 2
   description: "Cluster raw materials with static supplier/cost history & strict cluster isolation"
 }
 
@@ -2302,8 +3267,38 @@ export const CL_RAW_MATERIALS_OMD = `@meta {
     show_in_form: true
     show_in_table: true
   }
+  field "supplier_state" {
+    label: "Supplier State"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["Maharashtra", "Gujarat", "Karnataka", "Telangana", "Andhra_Pradesh", "Tamil_Nadu", "Haryana", "Jharkhand", "Delhi", "Other_State"]
+    default: "Telangana"
+    show_in_form: true
+    show_in_table: false
+  }
+  field "hsn_code" {
+    label: "HSN Code"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    placeholder: "e.g., 5205"
+    pattern: "^[0-9]{4,8}$"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "gst_rate_pct" {
+    label: "GST Rate (%)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    default: 5
+    min: 0
+    show_in_form: true
+    show_in_table: true
+  }
   field "cost_per_kg_inr" {
-    label: "Rate / kg (₹)"
+    label: "Rate / kg (₹, moving avg)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
@@ -2319,6 +3314,7 @@ export const CL_RAW_MATERIALS_OMD = `@meta {
     min: 0
     alert_if: "available_stock_kg <= reorder_level_kg"
     required: true
+    posted_only: true
     show_in_form: true
     show_in_table: true
   }
@@ -2383,8 +3379,8 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
   code: "PO"
   icon: "Truck"
   category: "Procurement"
-  schema_version: 1
-  description: "Track thread, dye & brass purchase orders with delivery delays & payment status"
+  schema_version: 3
+  description: "Thread, dye & brass POs: delivery delays, goods receipt with QC rejects and lot capture, GST bill, part payments and moving-average cost"
 }
 
 @tenancy {
@@ -2397,7 +3393,7 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
   branch: "cl_po_branch"
   store: "purchase_orders"
   primary_key: "po_id"
-  auto_id_format: "CPO-2026-{SEQ:4}"
+  auto_id_format: "CPO-{YYYY}-{SEQ:4}"
 }
 
 @access {
@@ -2410,7 +3406,7 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
 
 @schema {
   field "po_id" {
-    label: "PO ID"
+    label: "PO Number"
     db_type: "string"
     ui_input: "readonly_badge"
     tier: "dynamic"
@@ -2428,7 +3424,7 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "material_sku" {
-    label: "Material SKU"
+    label: "Raw Material SKU"
     db_type: "foreign_key"
     ui_input: "searchable_dropdown"
     tier: "dynamic"
@@ -2445,8 +3441,46 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
     show_in_form: true
     show_in_table: true
   }
+  field "supplier_state" {
+    label: "Supplier State"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["Maharashtra", "Gujarat", "Karnataka", "Telangana", "Andhra_Pradesh", "Tamil_Nadu", "Haryana", "Jharkhand", "Delhi", "Other_State"]
+    default: "Telangana"
+    show_in_form: true
+    show_in_table: false
+  }
+  field "supply_type" {
+    label: "Supply"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "dynamic"
+    options: ["Intra_State", "Inter_State"]
+    readonly: true
+    show_in_form: false
+    show_in_table: true
+  }
+  field "hsn_code" {
+    label: "HSN"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    readonly: true
+    show_in_form: false
+    show_in_table: true
+  }
+  field "gst_rate_pct" {
+    label: "GST %"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    readonly: true
+    show_in_form: true
+    show_in_table: true
+  }
   field "ordered_qty_kg" {
-    label: "Qty (kg)"
+    label: "Ordered Qty (kg)"
     db_type: "float"
     ui_input: "number_box"
     tier: "dynamic"
@@ -2456,20 +3490,22 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "po_rate_inr" {
-    label: "Rate / kg (₹)"
+    label: "PO Rate / kg (₹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
+    visible_to: ["admin", "cluster_lead"]
     show_in_form: true
     show_in_table: true
   }
   field "po_total_inr" {
-    label: "Total (₹)"
+    label: "Order Value excl. GST (₹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
-    formula: "ordered_qty_kg * po_rate_inr"
     precision: 2
+    formula: "ordered_qty_kg * po_rate_inr"
+    visible_to: ["admin", "cluster_lead"]
     show_in_form: true
     show_in_table: true
   }
@@ -2478,11 +3514,12 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
     db_type: "datetime"
     ui_input: "datetime_picker"
     tier: "dynamic"
+    required: true
     show_in_form: true
     show_in_table: true
   }
   field "received_qty_kg" {
-    label: "Received Qty (kg)"
+    label: "Received (kg)"
     db_type: "float"
     ui_input: "number_box"
     tier: "dynamic"
@@ -2490,33 +3527,236 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
     show_in_form: false
     show_in_table: true
   }
-  field "po_status" {
-    label: "PO Status"
-    db_type: "enum"
-    ui_input: "segmented_buttons"
+  field "accepted_qty_kg" {
+    label: "Accepted after QC (kg)"
+    db_type: "float"
+    ui_input: "number_box"
     tier: "dynamic"
-    options: ["Ordered", "Delayed", "Received"]
-    default: "Ordered"
-    show_in_form: true
+    min: 0
+    show_in_form: false
     show_in_table: true
   }
-  field "payment_status" {
-    label: "Payment"
-    db_type: "enum"
-    ui_input: "segmented_buttons"
+  field "rejected_qty_kg" {
+    label: "Rejected at Receipt (kg)"
+    db_type: "computed_float"
+    ui_input: "live_formula_pill"
     tier: "dynamic"
-    options: ["Unpaid", "Paid"]
-    default: "Unpaid"
-    show_in_form: true
+    precision: 2
+    formula: "received_qty_kg - accepted_qty_kg"
+    compute_when: "received_qty_kg > 0 && accepted_qty_kg >= 0"
+    alert_if: "> 0"
+    show_in_form: false
     show_in_table: true
   }
-  field "paid_at" {
-    label: "Paid At"
+  field "rejection_note" {
+    label: "Rejection Reason"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    placeholder: "e.g., surface seams on 2 coils"
+    show_in_form: true
+    show_in_table: false
+  }
+  field "heat_lot_no" {
+    label: "Supplier Lot No."
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    placeholder: "From the bag / drum label"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "mtc_no" {
+    label: "Test / Quality Cert No."
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    placeholder: "Can be added after receipt"
+    show_in_form: true
+    show_in_table: false
+  }
+  field "received_at" {
+    label: "Received At"
     db_type: "datetime"
     ui_input: "datetime_picker"
     tier: "dynamic"
     show_in_form: false
     show_in_table: true
+  }
+  field "bill_taxable_inr" {
+    label: "Bill excl. GST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "accepted_qty_kg * po_rate_inr"
+    compute_when: "accepted_qty_kg > 0"
+    visible_to: ["admin", "cluster_lead"]
+    show_in_form: false
+    show_in_table: true
+  }
+  field "gst_inr" {
+    label: "Input GST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "bill_taxable_inr * gst_rate_pct / 100"
+    compute_when: "accepted_qty_kg > 0"
+    visible_to: ["admin", "cluster_lead"]
+    show_in_form: false
+    show_in_table: true
+  }
+  field "cgst_inr" {
+    label: "CGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "bill_taxable_inr * gst_rate_pct / 200"
+    compute_when: "accepted_qty_kg > 0 && supply_type == 'Intra_State'"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "sgst_inr" {
+    label: "SGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "gst_inr - cgst_inr"
+    compute_when: "accepted_qty_kg > 0 && supply_type == 'Intra_State'"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "igst_inr" {
+    label: "IGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "bill_taxable_inr * gst_rate_pct / 100"
+    compute_when: "accepted_qty_kg > 0 && supply_type == 'Inter_State'"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "bill_total_inr" {
+    label: "Bill Total incl. GST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "bill_taxable_inr + gst_inr"
+    compute_when: "accepted_qty_kg > 0"
+    visible_to: ["admin", "cluster_lead"]
+    show_in_form: false
+    show_in_table: true
+  }
+  field "debit_note_inr" {
+    label: "Debit Note for Rejects (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "rejected_qty_kg * po_rate_inr * (1 + gst_rate_pct / 100)"
+    compute_when: "rejected_qty_kg > 0"
+    visible_to: ["admin", "cluster_lead"]
+    show_in_form: false
+    show_in_table: true
+  }
+  field "amount_paid_inr" {
+    label: "Paid (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "SUM(payments.amount_inr)"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "balance_due_inr" {
+    label: "Balance Due (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "bill_total_inr - amount_paid_inr"
+    compute_when: "accepted_qty_kg > 0"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "payment_status" {
+    label: "Payment Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Unpaid", "Partial", "Paid"]
+    default: "Unpaid"
+    readonly: true
+    show_in_form: false
+    show_in_table: true
+  }
+  field "paid_at" {
+    label: "Fully Paid At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "po_status" {
+    label: "Delivery Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Ordered", "In_Transit", "Delayed", "Received"]
+    default: "Ordered"
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@sub_schema {
+  table "payments" {
+    label: "Payments"
+    field "paid_on" {
+      label: "Paid On"
+      db_type: "datetime"
+      ui_input: "datetime_picker"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "amount_inr" {
+      label: "Amount (₹)"
+      db_type: "currency"
+      ui_input: "currency_box"
+      min: 0.01
+      show_in_form: false
+      show_in_table: true
+    }
+    field "mode" {
+      label: "Mode"
+      db_type: "enum"
+      ui_input: "dropdown"
+      options: ["Bank", "UPI", "Cash", "Cheque"]
+      default: "Bank"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "reference" {
+      label: "UTR / Cheque No."
+      db_type: "string"
+      ui_input: "text_box"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "recorded_by" {
+      label: "Recorded By"
+      db_type: "string"
+      ui_input: "text_box"
+      show_in_form: false
+      show_in_table: true
+    }
   }
 }
 
@@ -2526,19 +3766,32 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
     target_store: "raw_materials"
     key_field: "sku_code"
     display_field: "material_name"
-    subtext_field: "available_stock_kg"
+    subtext_field: "supplier_name"
     auto_fill {
       supplier_name: "supplier_name"
+      supplier_state: "supplier_state"
       po_rate_inr: "cost_per_kg_inr"
+      hsn_code: "hsn_code"
+      gst_rate_pct: "gst_rate_pct"
     }
   }
 }
 
 @constraints {
+  rule "gst_rate_set" {
+    on: ["create"]
+    when: "!(this.gst_rate_pct >= 0)"
+    error_message: "Set the GST rate (and HSN) on the raw material master before raising a PO for it."
+  }
   rule "over_receipt_tolerance" {
     on: ["receive_cl_po"]
     when: "this.received_qty_kg > this.ordered_qty_kg * 1.1"
     error_message: "Received more than 10% over the PO quantity. Amend the PO before booking the excess."
+  }
+  rule "accepted_within_received" {
+    on: ["receive_cl_po"]
+    when: "this.accepted_qty_kg > this.received_qty_kg"
+    error_message: "Accepted kg can't be more than the kg received."
   }
 }
 
@@ -2546,22 +3799,39 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
   state_field: "po_status"
   initial: "Ordered"
   lock_editing_in: ["Received"]
+  editable_when_locked: ["payments", "mtc_no", "rejection_note"]
+  transition "mark_cl_in_transit" {
+    from: ["Ordered", "Delayed"]
+    to: "In_Transit"
+    label: "Mark In Transit"
+    allowed_roles: ["admin", "cluster_lead"]
+  }
   transition "mark_cl_delayed" {
-    from: ["Ordered"]
+    from: ["Ordered", "In_Transit"]
     to: "Delayed"
     label: "Flag Delay"
     allowed_roles: ["admin", "cluster_lead"]
   }
   transition "receive_cl_po" {
-    from: ["Ordered", "Delayed"]
+    from: ["Ordered", "In_Transit", "Delayed"]
     to: "Received"
-    label: "Receive & Add Stock"
+    label: "Receive & Restock"
     allowed_roles: ["admin", "cluster_lead"]
-    requires: ["received_qty_kg"]
+    requires: ["received_qty_kg", "accepted_qty_kg"]
   }
 }
 
 @automation {
+  trigger "revalue_cl_material" {
+    on: "state_changed"
+    when: "this.po_status == 'Received' && this.accepted_qty_kg > 0"
+    target_branch: "cl_inventory_branch"
+    target_store: "raw_materials"
+    match_key: "sku_code == this.material_sku"
+    action: "set"
+    target_field: "cost_per_kg_inr"
+    by_value: "(target.available_stock_kg * target.cost_per_kg_inr + this.accepted_qty_kg * this.po_rate_inr) / (target.available_stock_kg + this.accepted_qty_kg)"
+  }
   trigger "restock_cl_material" {
     on: "state_changed"
     when: "this.po_status == 'Received'"
@@ -2570,19 +3840,53 @@ export const CL_PURCHASE_ORDERS_OMD = `@meta {
     match_key: "sku_code == this.material_sku"
     action: "increment"
     target_field: "available_stock_kg"
-    by_value: "this.received_qty_kg"
+    by_value: "this.accepted_qty_kg"
+  }
+  rule "intra_state_supply" {
+    on: "before_save"
+    when: "this.supplier_state == 'Telangana'"
+    set_field: "supply_type"
+    to_value: "Intra_State"
+  }
+  rule "inter_state_supply" {
+    on: "before_save"
+    when: "this.supplier_state != 'Telangana'"
+    set_field: "supply_type"
+    to_value: "Inter_State"
+  }
+  rule "payment_paid" {
+    on: "before_save"
+    when: "this.balance_due_inr <= 0 && (this.amount_paid_inr > 0)"
+    set_field: "payment_status"
+    to_value: "Paid"
+  }
+  rule "payment_partial" {
+    on: "before_save"
+    when: "this.amount_paid_inr > 0 && this.balance_due_inr > 0"
+    set_field: "payment_status"
+    to_value: "Partial"
+  }
+  rule "payment_unpaid" {
+    on: "before_save"
+    when: "!(this.amount_paid_inr > 0)"
+    set_field: "payment_status"
+    to_value: "Unpaid"
   }
 }
 
 @views {
-  kpi "Open POs" {
+  kpi "Open / Delayed POs" {
     aggregate: "COUNT(po_id)"
     filter: "po_status != 'Received'"
   }
-  kpi "Unpaid POs" {
-    aggregate: "SUM(po_total_inr)"
+  kpi "Payables Due" {
+    aggregate: "SUM(balance_due_inr)"
     unit: "₹"
-    filter: "payment_status == 'Unpaid'"
+    filter: "balance_due_inr > 0"
+  }
+  kpi "Rejected at Receipt" {
+    aggregate: "SUM(rejected_qty_kg)"
+    unit: "kg"
   }
   default_sort: "po_id desc"
   exports: ["csv", "json", "tally_xml"]
@@ -2593,7 +3897,7 @@ export const CL_FINISHED_GOODS_OMD = `@meta {
   code: "FG"
   icon: "PackageCheck"
   category: "Inventory"
-  schema_version: 1
+  schema_version: 2
   description: "Handloom sarees & Pembarthy brassware stock ready for outlet & bulk orders"
 }
 
@@ -2665,12 +3969,33 @@ export const CL_FINISHED_GOODS_OMD = `@meta {
     show_in_form: true
     show_in_table: true
   }
+  field "hsn_code" {
+    label: "HSN Code"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    placeholder: "e.g., 5208"
+    pattern: "^[0-9]{4,8}$"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "gst_rate_pct" {
+    label: "GST Rate (%)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    default: 5
+    min: 0
+    show_in_form: true
+    show_in_table: true
+  }
   field "available_pcs" {
     label: "Ready Stock (pcs)"
     db_type: "integer"
     ui_input: "number_box"
     tier: "dynamic"
     min: 0
+    posted_only: true
     alert_if: "< 15"
     show_in_form: true
     show_in_table: true
@@ -2691,8 +4016,8 @@ export const CL_SALES_ORDERS_OMD = `@meta {
   code: "SL"
   icon: "ShoppingBag"
   category: "Sales & CA"
-  schema_version: 1
-  description: "Cluster retail outlet sales & bulk wholesale orders with payment tracking"
+  schema_version: 3
+  description: "Cluster outlet sales & wholesale orders: GST invoice, e-way bill, part payments and credit notes"
 }
 
 @tenancy {
@@ -2705,7 +4030,7 @@ export const CL_SALES_ORDERS_OMD = `@meta {
   branch: "cl_sales_branch"
   store: "outlet_orders"
   primary_key: "order_id"
-  auto_id_format: "CSL-2026-{SEQ:4}"
+  auto_id_format: "CSL-{YYYY}-{SEQ:4}"
 }
 
 @access {
@@ -2718,7 +4043,7 @@ export const CL_SALES_ORDERS_OMD = `@meta {
 
 @schema {
   field "order_id" {
-    label: "Order ID"
+    label: "Invoice ID"
     db_type: "string"
     ui_input: "readonly_badge"
     tier: "dynamic"
@@ -2736,7 +4061,7 @@ export const CL_SALES_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "order_type" {
-    label: "Sale Type"
+    label: "Channel"
     db_type: "enum"
     ui_input: "segmented_buttons"
     tier: "dynamic"
@@ -2746,7 +4071,7 @@ export const CL_SALES_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "fg_sku" {
-    label: "Product SKU"
+    label: "Finished Good SKU"
     db_type: "foreign_key"
     ui_input: "searchable_dropdown"
     tier: "dynamic"
@@ -2755,12 +4080,44 @@ export const CL_SALES_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "customer_name" {
-    label: "Buyer / Wholesale Party"
+    label: "Customer / Buyer"
     db_type: "string"
     ui_input: "text_box"
     tier: "static"
     required: true
+    suggest_from_history: true
     show_in_form: true
+    show_in_table: true
+  }
+  field "customer_gstin" {
+    label: "Customer GSTIN"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    placeholder: "27ABCDE1234F1Z5"
+    pattern: "^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$"
+    show_in_form: true
+    show_in_table: false
+  }
+  field "place_of_supply" {
+    label: "Place of Supply"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["Maharashtra", "Gujarat", "Karnataka", "Telangana", "Andhra_Pradesh", "Tamil_Nadu", "Haryana", "Jharkhand", "Delhi", "Other_State"]
+    default: "Telangana"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "supply_type" {
+    label: "Supply"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "dynamic"
+    options: ["Intra_State", "Inter_State"]
+    readonly: true
+    show_in_form: false
     show_in_table: true
   }
   field "qty_pcs" {
@@ -2768,42 +4125,182 @@ export const CL_SALES_ORDERS_OMD = `@meta {
     db_type: "integer"
     ui_input: "number_box"
     tier: "dynamic"
-    min: 1
     default: 10
+    min: 1
+    required: true
     show_in_form: true
     show_in_table: true
   }
   field "unit_price_inr" {
-    label: "Price / pc (₹)"
+    label: "Price / pc excl. GST (₹)"
     db_type: "currency"
     ui_input: "currency_box"
     tier: "static"
     default: 1800
+    required: true
     show_in_form: true
     show_in_table: true
   }
-  field "order_total_inr" {
-    label: "Total (₹)"
+  field "hsn_code" {
+    label: "HSN"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    readonly: true
+    show_in_form: false
+    show_in_table: true
+  }
+  field "gst_rate_pct" {
+    label: "GST %"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    readonly: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "taxable_value_inr" {
+    label: "Taxable Value (₹)"
     db_type: "computed_currency"
     ui_input: "live_formula_pill"
     tier: "dynamic"
-    formula: "qty_pcs * unit_price_inr"
     precision: 2
+    formula: "qty_pcs * unit_price_inr"
     show_in_form: true
+    show_in_table: true
+  }
+  field "gst_inr" {
+    label: "GST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "taxable_value_inr * gst_rate_pct / 100"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "cgst_inr" {
+    label: "CGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "taxable_value_inr * gst_rate_pct / 200"
+    compute_when: "supply_type == 'Intra_State'"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "sgst_inr" {
+    label: "SGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "gst_inr - cgst_inr"
+    compute_when: "supply_type == 'Intra_State'"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "igst_inr" {
+    label: "IGST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "taxable_value_inr * gst_rate_pct / 100"
+    compute_when: "supply_type == 'Inter_State'"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "order_total_inr" {
+    label: "Invoice Total incl. GST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "taxable_value_inr + gst_inr"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "eway_bill_no" {
+    label: "E-way Bill No."
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    placeholder: "12 digits, needed above ₹50,000"
+    pattern: "^[0-9]{12}$"
+    show_in_form: true
+    show_in_table: false
+  }
+  field "amount_paid_inr" {
+    label: "Paid (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "SUM(payments.amount_inr)"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "credited_inr" {
+    label: "Credit Notes (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "dynamic"
+    default: 0
+    readonly: true
+    show_in_form: false
+    show_in_table: true
+  }
+  field "returned_pcs" {
+    label: "Returned (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    default: 0
+    readonly: true
+    show_in_form: false
+    show_in_table: false
+  }
+  field "balance_due_inr" {
+    label: "Balance Due (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "order_total_inr - amount_paid_inr - credited_inr"
+    show_in_form: false
     show_in_table: true
   }
   field "payment_status" {
-    label: "Payment"
+    label: "Payment Status"
     db_type: "enum"
     ui_input: "segmented_buttons"
     tier: "dynamic"
-    options: ["Unpaid", "Paid"]
+    options: ["Unpaid", "Partial", "Paid"]
     default: "Unpaid"
-    show_in_form: true
+    readonly: true
+    show_in_form: false
     show_in_table: true
   }
   field "paid_at" {
-    label: "Paid At"
+    label: "Fully Paid At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "dispatched_at" {
+    label: "Dispatched At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: false
+  }
+  field "invoiced_at" {
+    label: "Invoiced At"
     db_type: "datetime"
     ui_input: "datetime_picker"
     tier: "dynamic"
@@ -2811,7 +4308,7 @@ export const CL_SALES_ORDERS_OMD = `@meta {
     show_in_table: true
   }
   field "status" {
-    label: "Order Status"
+    label: "Dispatch Status"
     db_type: "enum"
     ui_input: "segmented_buttons"
     tier: "dynamic"
@@ -2819,6 +4316,50 @@ export const CL_SALES_ORDERS_OMD = `@meta {
     default: "Draft"
     show_in_form: true
     show_in_table: true
+  }
+}
+
+@sub_schema {
+  table "payments" {
+    label: "Payments"
+    field "paid_on" {
+      label: "Paid On"
+      db_type: "datetime"
+      ui_input: "datetime_picker"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "amount_inr" {
+      label: "Amount (₹)"
+      db_type: "currency"
+      ui_input: "currency_box"
+      min: 0.01
+      show_in_form: false
+      show_in_table: true
+    }
+    field "mode" {
+      label: "Mode"
+      db_type: "enum"
+      ui_input: "dropdown"
+      options: ["Bank", "UPI", "Cash", "Cheque"]
+      default: "Bank"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "reference" {
+      label: "UTR / Cheque No."
+      db_type: "string"
+      ui_input: "text_box"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "recorded_by" {
+      label: "Recorded By"
+      db_type: "string"
+      ui_input: "text_box"
+      show_in_form: false
+      show_in_table: true
+    }
   }
 }
 
@@ -2832,6 +4373,8 @@ export const CL_SALES_ORDERS_OMD = `@meta {
     filter: "available_pcs > 0"
     auto_fill {
       unit_price_inr: "unit_selling_price_inr"
+      hsn_code: "hsn_code"
+      gst_rate_pct: "gst_rate_pct"
     }
   }
 }
@@ -2842,12 +4385,23 @@ export const CL_SALES_ORDERS_OMD = `@meta {
     when: "this.qty_pcs > lookup.fg_sku.available_pcs"
     error_message: "Not enough finished goods stock in cluster outlet."
   }
+  rule "gst_rate_set" {
+    on: ["create"]
+    when: "!(this.gst_rate_pct >= 0)"
+    error_message: "Set the GST rate (and HSN) on the finished good before invoicing it."
+  }
+  rule "eway_bill_needed" {
+    on: ["dispatch_cl_order"]
+    when: "this.order_total_inr > 50000 && !this.eway_bill_no"
+    error_message: "Goods worth more than ₹50,000 need an e-way bill. Enter its 12-digit number on the order, then dispatch."
+  }
 }
 
 @workflow {
   state_field: "status"
   initial: "Draft"
   lock_editing_in: ["Invoiced"]
+  editable_when_locked: ["payments"]
   transition "dispatch_cl_order" {
     from: "Draft"
     to: "Dispatched"
@@ -2873,17 +4427,47 @@ export const CL_SALES_ORDERS_OMD = `@meta {
     target_field: "available_pcs"
     by_value: "this.qty_pcs"
   }
+  rule "intra_state_supply" {
+    on: "before_save"
+    when: "this.place_of_supply == 'Telangana'"
+    set_field: "supply_type"
+    to_value: "Intra_State"
+  }
+  rule "inter_state_supply" {
+    on: "before_save"
+    when: "this.place_of_supply != 'Telangana'"
+    set_field: "supply_type"
+    to_value: "Inter_State"
+  }
+  rule "payment_paid" {
+    on: "before_save"
+    when: "this.balance_due_inr <= 0 && (this.amount_paid_inr > 0 || this.credited_inr > 0)"
+    set_field: "payment_status"
+    to_value: "Paid"
+  }
+  rule "payment_partial" {
+    on: "before_save"
+    when: "this.amount_paid_inr > 0 && this.balance_due_inr > 0"
+    set_field: "payment_status"
+    to_value: "Partial"
+  }
+  rule "payment_unpaid" {
+    on: "before_save"
+    when: "!(this.amount_paid_inr > 0 || this.credited_inr > 0)"
+    set_field: "payment_status"
+    to_value: "Unpaid"
+  }
 }
 
 @views {
-  kpi "Cluster Sales" {
-    aggregate: "SUM(order_total_inr)"
+  kpi "Cluster Sales excl. GST" {
+    aggregate: "SUM(taxable_value_inr)"
     unit: "₹"
   }
-  kpi "Unpaid Orders" {
-    aggregate: "SUM(order_total_inr)"
+  kpi "Receivables Due" {
+    aggregate: "SUM(balance_due_inr)"
     unit: "₹"
-    filter: "payment_status == 'Unpaid'"
+    filter: "balance_due_inr > 0 && status != 'Draft'"
   }
   default_sort: "order_id desc"
   exports: ["csv", "json", "tally_xml"]
@@ -2894,7 +4478,7 @@ export const CL_EXPENSES_OMD = `@meta {
   code: "EX"
   icon: "Wallet"
   category: "Finance"
-  schema_version: 1
+  schema_version: 2
   description: "Current/electricity bills, shed rent, loom/lathe maintenance & wages with payment timestamps"
 }
 
@@ -2908,7 +4492,7 @@ export const CL_EXPENSES_OMD = `@meta {
   branch: "cl_expense_branch"
   store: "expenses"
   primary_key: "expense_id"
-  auto_id_format: "CEX-2026-{SEQ:4}"
+  auto_id_format: "CEX-{YYYY}-{SEQ:4}"
 }
 
 @access {
@@ -2968,23 +4552,109 @@ export const CL_EXPENSES_OMD = `@meta {
     show_in_form: true
     show_in_table: true
   }
+  field "amount_paid_inr" {
+    label: "Paid (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "SUM(payments.amount_inr)"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "balance_due_inr" {
+    label: "Balance Due (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "amount_inr - amount_paid_inr"
+    show_in_form: false
+    show_in_table: true
+  }
   field "payment_status" {
     label: "Payment Status"
     db_type: "enum"
     ui_input: "segmented_buttons"
     tier: "dynamic"
-    options: ["Unpaid", "Paid"]
+    options: ["Unpaid", "Partial", "Paid"]
     default: "Unpaid"
-    show_in_form: true
+    readonly: true
+    show_in_form: false
     show_in_table: true
   }
   field "paid_at" {
-    label: "Paid Timestamp"
+    label: "Fully Paid At"
     db_type: "datetime"
     ui_input: "datetime_picker"
     tier: "dynamic"
     show_in_form: false
     show_in_table: true
+  }
+}
+
+@sub_schema {
+  table "payments" {
+    label: "Payments"
+    field "paid_on" {
+      label: "Paid On"
+      db_type: "datetime"
+      ui_input: "datetime_picker"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "amount_inr" {
+      label: "Amount (₹)"
+      db_type: "currency"
+      ui_input: "currency_box"
+      min: 0.01
+      show_in_form: false
+      show_in_table: true
+    }
+    field "mode" {
+      label: "Mode"
+      db_type: "enum"
+      ui_input: "dropdown"
+      options: ["Bank", "UPI", "Cash", "Cheque"]
+      default: "Bank"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "reference" {
+      label: "UTR / Cheque No."
+      db_type: "string"
+      ui_input: "text_box"
+      show_in_form: false
+      show_in_table: true
+    }
+    field "recorded_by" {
+      label: "Recorded By"
+      db_type: "string"
+      ui_input: "text_box"
+      show_in_form: false
+      show_in_table: true
+    }
+  }
+}
+
+@automation {
+  rule "payment_paid" {
+    on: "before_save"
+    when: "this.balance_due_inr <= 0 && (this.amount_paid_inr > 0)"
+    set_field: "payment_status"
+    to_value: "Paid"
+  }
+  rule "payment_partial" {
+    on: "before_save"
+    when: "this.amount_paid_inr > 0 && this.balance_due_inr > 0"
+    set_field: "payment_status"
+    to_value: "Partial"
+  }
+  rule "payment_unpaid" {
+    on: "before_save"
+    when: "!(this.amount_paid_inr > 0)"
+    set_field: "payment_status"
+    to_value: "Unpaid"
   }
 }
 
@@ -2994,11 +4664,1114 @@ export const CL_EXPENSES_OMD = `@meta {
     unit: "₹"
   }
   kpi "Unpaid Bills" {
-    aggregate: "SUM(amount_inr)"
+    aggregate: "SUM(balance_due_inr)"
     unit: "₹"
-    filter: "payment_status == 'Unpaid'"
+    filter: "balance_due_inr > 0"
   }
   default_sort: "expense_id desc"
+  exports: ["csv", "json", "tally_xml"]
+}`;
+
+export const STOCK_COUNTS_OMD = `@meta {
+  title: "Stock Counts & Adjustments"
+  code: "SC"
+  icon: "ClipboardCheck"
+  category: "Inventory"
+  schema_version: 1
+  description: "Cycle counts and write-offs: counted vs book with a reason, approved by a second person, then posted to stock"
+}
+
+@database {
+  branch: "stock_count_branch"
+  store: "stock_counts"
+  primary_key: "count_id"
+  auto_id_format: "STC-{YYYY}-{SEQ:4}"
+}
+
+@access {
+  roles: ["admin", "owner", "floor_supervisor"]
+  screen_view: ["admin", "owner", "floor_supervisor"]
+  can_create: ["admin", "owner", "floor_supervisor"]
+  can_edit: ["admin", "owner", "floor_supervisor"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "count_id" {
+    label: "Count No."
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "item_kind" {
+    label: "Item Counted"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Raw_Material", "Finished_Good"]
+    default: "Raw_Material"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "material_sku" {
+    label: "Raw Material"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    visible_when: "item_kind == 'Raw_Material'"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "fg_sku" {
+    label: "Finished Good"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    visible_when: "item_kind == 'Finished_Good'"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "book_qty" {
+    label: "Book Qty (system, at count)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    readonly: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "counted_qty" {
+    label: "Counted Qty"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 0
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "variance_qty" {
+    label: "Variance"
+    db_type: "computed_float"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "counted_qty - book_qty"
+    alert_if: "< 0"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "unit_value_inr" {
+    label: "Value / Unit (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "dynamic"
+    readonly: true
+    visible_to: ["admin", "owner"]
+    show_in_form: true
+    show_in_table: true
+  }
+  field "variance_value_inr" {
+    label: "Variance Value (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "variance_qty * unit_value_inr"
+    visible_to: ["admin", "owner"]
+    show_in_form: true
+    show_in_table: true
+  }
+  field "reason_code" {
+    label: "Reason"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "dynamic"
+    options: ["Cycle_Count", "Damage", "Theft_Loss", "Data_Entry_Error", "Scrap_Writeoff", "Found_Stock", "Opening_Balance"]
+    default: "Cycle_Count"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "notes" {
+    label: "What Happened"
+    db_type: "text"
+    ui_input: "textarea"
+    tier: "dynamic"
+    placeholder: "Needed for damage, loss and scrap write-offs"
+    show_in_form: true
+    show_in_table: false
+  }
+  field "created_by_name" {
+    label: "Counted By"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    readonly: true
+    show_in_form: false
+    show_in_table: true
+  }
+  field "approved_by" {
+    label: "Approved By"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "approved_at" {
+    label: "Approved At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "status" {
+    label: "Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Draft", "Approved", "Rejected"]
+    default: "Draft"
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@correlations {
+  link "material_sku" {
+    target_branch: "inventory_branch"
+    target_store: "raw_materials"
+    key_field: "sku_code"
+    display_field: "material_name"
+    subtext_field: "available_stock_kg"
+    auto_fill {
+      book_qty: "available_stock_kg"
+      unit_value_inr: "cost_per_kg_inr"
+    }
+  }
+  link "fg_sku" {
+    target_branch: "fg_branch"
+    target_store: "finished_goods"
+    key_field: "fg_sku"
+    display_field: "item_name"
+    subtext_field: "available_pcs"
+    auto_fill {
+      book_qty: "available_pcs"
+      unit_value_inr: "unit_selling_price_inr"
+    }
+  }
+}
+
+@constraints {
+  rule "item_picked" {
+    when: "(this.item_kind == 'Raw_Material' && !this.material_sku) || (this.item_kind == 'Finished_Good' && !this.fg_sku)"
+    error_message: "Pick the item you counted."
+  }
+  rule "one_item_per_count" {
+    when: "this.material_sku && this.fg_sku"
+    error_message: "A count is for one item. Make a separate count for the other one."
+  }
+  rule "writeoff_needs_note" {
+    when: "(this.reason_code == 'Damage' || this.reason_code == 'Theft_Loss' || this.reason_code == 'Scrap_Writeoff') && !this.notes"
+    error_message: "Write what happened: damage, loss and scrap write-offs need a note for the approver."
+  }
+}
+
+@workflow {
+  state_field: "status"
+  initial: "Draft"
+  lock_editing_in: ["Approved", "Rejected"]
+  transition "approve_count" {
+    from: "Draft"
+    to: "Approved"
+    label: "Approve & Post"
+    allowed_roles: ["admin", "owner"]
+    not_by_creator: true
+  }
+  transition "reject_count" {
+    from: "Draft"
+    to: "Rejected"
+    label: "Reject (Recount)"
+    allowed_roles: ["admin", "owner"]
+  }
+}
+
+@automation {
+  trigger "post_raw_variance" {
+    on: "state_changed"
+    when: "this.status == 'Approved' && this.item_kind == 'Raw_Material'"
+    target_branch: "inventory_branch"
+    target_store: "raw_materials"
+    match_key: "sku_code == this.material_sku"
+    action: "increment"
+    target_field: "available_stock_kg"
+    by_value: "this.variance_qty"
+  }
+  trigger "post_fg_variance" {
+    on: "state_changed"
+    when: "this.status == 'Approved' && this.item_kind == 'Finished_Good'"
+    target_branch: "fg_branch"
+    target_store: "finished_goods"
+    match_key: "fg_sku == this.fg_sku"
+    action: "increment"
+    target_field: "available_pcs"
+    by_value: "this.variance_qty"
+  }
+}
+
+@views {
+  kpi "Awaiting Approval" {
+    aggregate: "COUNT(count_id)"
+    filter: "status == 'Draft'"
+  }
+  kpi "Net Variance Posted" {
+    aggregate: "SUM(variance_value_inr)"
+    unit: "₹"
+    filter: "status == 'Approved'"
+  }
+  kpi "Write-offs" {
+    aggregate: "COUNT(count_id)"
+    filter: "status == 'Approved' && variance_qty < 0"
+  }
+  default_sort: "count_id desc"
+  exports: ["csv", "json"]
+}`;
+
+export const CUSTOMER_RETURNS_OMD = `@meta {
+  title: "Customer Returns (RMA)"
+  code: "RT"
+  icon: "Undo2"
+  category: "Sales & CA"
+  schema_version: 1
+  description: "Returned pieces are inspected before any re-enter FG stock; the invoice is credited for what came back"
+}
+
+@tenancy {
+  mode: "strict_wall"
+  tenant_field: "outlet_id"
+  parent_rollup_roles: ["admin", "owner"]
+}
+
+@database {
+  branch: "returns_branch"
+  store: "returns"
+  primary_key: "rma_id"
+  auto_id_format: "RMA-{YYYY}-{SEQ:4}"
+}
+
+@access {
+  roles: ["admin", "owner", "outlet_manager"]
+  screen_view: ["admin", "owner", "outlet_manager"]
+  can_create: ["admin", "owner", "outlet_manager"]
+  can_edit: ["admin", "owner"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "rma_id" {
+    label: "RMA No."
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "outlet_id" {
+    label: "Outlet"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["OUTLET-A", "OUTLET-B"]
+    default: "OUTLET-A"
+    readonly: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "order_id" {
+    label: "Original Invoice"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "customer_name" {
+    label: "Customer"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    readonly: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "fg_sku" {
+    label: "Finished Good"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    readonly: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "unit_price_inr" {
+    label: "Invoiced Price / pc (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "static"
+    readonly: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "gst_rate_pct" {
+    label: "GST %"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    readonly: true
+    show_in_form: true
+    show_in_table: false
+  }
+  field "qty_returned_pcs" {
+    label: "Qty Returned (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 1
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "reason" {
+    label: "Reason"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "dynamic"
+    options: ["Thread_Damage", "Plating_Defect", "Wrong_Item", "Excess_Qty"]
+    default: "Thread_Damage"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "qty_restock_pcs" {
+    label: "Passed Inspection (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 0
+    show_in_form: false
+    show_in_table: true
+  }
+  field "reject_pct" {
+    label: "Rejected %"
+    db_type: "computed_float"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 1
+    formula: "((qty_returned_pcs - qty_restock_pcs) / qty_returned_pcs) * 100"
+    compute_when: "qty_restock_pcs >= 0"
+    alert_if: "> 20"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "credit_note_inr" {
+    label: "Credit Note incl. GST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "qty_returned_pcs * unit_price_inr * (1 + gst_rate_pct / 100)"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "inspected_at" {
+    label: "Inspected At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "inspected_by" {
+    label: "Inspected By"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "status" {
+    label: "Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Received", "Inspected"]
+    default: "Received"
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@correlations {
+  link "order_id" {
+    target_branch: "sales_branch"
+    target_store: "outlet_orders"
+    key_field: "order_id"
+    display_field: "customer_name"
+    subtext_field: "fg_sku"
+    filter: "status != 'Draft'"
+    auto_fill {
+      outlet_id: "outlet_id"
+      customer_name: "customer_name"
+      fg_sku: "fg_sku"
+      unit_price_inr: "unit_price_inr"
+      gst_rate_pct: "gst_rate_pct"
+    }
+  }
+}
+
+@constraints {
+  rule "no_more_than_shipped" {
+    when: "this.qty_returned_pcs > lookup.order_id.qty_pcs"
+    error_message: "More pieces are coming back than were shipped on this invoice."
+  }
+  rule "no_more_than_left" {
+    on: ["create"]
+    when: "this.qty_returned_pcs > lookup.order_id.qty_pcs - lookup.order_id.returned_pcs"
+    error_message: "More pieces are coming back than are left on this invoice (shipped minus earlier returns)."
+  }
+  rule "restock_within_return" {
+    on: ["inspect"]
+    when: "this.qty_restock_pcs > this.qty_returned_pcs"
+    error_message: "You cannot restock more pieces than came back."
+  }
+}
+
+@workflow {
+  state_field: "status"
+  initial: "Received"
+  lock_editing_in: ["Received", "Inspected"]
+  editable_when_locked: ["reason"]
+  transition "inspect" {
+    from: "Received"
+    to: "Inspected"
+    label: "Inspect, Restock & Credit"
+    allowed_roles: ["admin", "owner"]
+    requires: ["qty_restock_pcs"]
+  }
+}
+
+@automation {
+  trigger "restock_good_pieces" {
+    on: "state_changed"
+    when: "this.status == 'Inspected'"
+    target_branch: "fg_branch"
+    target_store: "finished_goods"
+    match_key: "fg_sku == this.fg_sku"
+    action: "increment"
+    target_field: "available_pcs"
+    by_value: "this.qty_restock_pcs"
+  }
+  trigger "count_the_return" {
+    on: "record_created"
+    target_branch: "sales_branch"
+    target_store: "outlet_orders"
+    match_key: "order_id == this.order_id"
+    action: "increment"
+    target_field: "returned_pcs"
+    by_value: "this.qty_returned_pcs"
+  }
+  trigger "credit_the_invoice" {
+    on: "state_changed"
+    when: "this.status == 'Inspected'"
+    target_branch: "sales_branch"
+    target_store: "outlet_orders"
+    match_key: "order_id == this.order_id"
+    action: "increment"
+    target_field: "credited_inr"
+    by_value: "this.credit_note_inr"
+  }
+}
+
+@views {
+  kpi "Open Returns" {
+    aggregate: "COUNT(rma_id)"
+    filter: "status == 'Received'"
+  }
+  kpi "Pieces Back in Stock" {
+    aggregate: "SUM(qty_restock_pcs)"
+    unit: "pcs"
+  }
+  kpi "Credit Notes" {
+    aggregate: "SUM(credit_note_inr)"
+    unit: "₹"
+    filter: "status == 'Inspected'"
+  }
+  default_sort: "rma_id desc"
+  exports: ["csv", "json", "tally_xml"]
+}`;
+
+export const CL_STOCK_COUNTS_OMD = `@meta {
+  title: "Stock Counts & Adjustments"
+  code: "SC"
+  icon: "ClipboardCheck"
+  category: "Inventory"
+  schema_version: 1
+  description: "Cycle counts and write-offs: counted vs book with a reason, approved by a second person, then posted to stock"
+}
+
+@tenancy {
+  mode: "strict_wall"
+  tenant_field: "cluster_id"
+  parent_rollup_roles: ["admin"]
+}
+@database {
+  branch: "cl_stock_count_branch"
+  store: "stock_counts"
+  primary_key: "count_id"
+  auto_id_format: "CSC-{YYYY}-{SEQ:4}"
+}
+
+@access {
+  roles: ["admin", "cluster_lead"]
+  screen_view: ["admin", "cluster_lead"]
+  can_create: ["admin", "cluster_lead"]
+  can_edit: ["admin", "cluster_lead"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "count_id" {
+    label: "Count No."
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "cluster_id" {
+    label: "Cluster"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["MOTHKUR_HANDLOOM", "PEMBARTHY_METALWARE"]
+    default: "MOTHKUR_HANDLOOM"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "item_kind" {
+    label: "Item Counted"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Raw_Material", "Finished_Good"]
+    default: "Raw_Material"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "material_sku" {
+    label: "Raw Material"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    visible_when: "item_kind == 'Raw_Material'"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "fg_sku" {
+    label: "Finished Good"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    visible_when: "item_kind == 'Finished_Good'"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "book_qty" {
+    label: "Book Qty (system, at count)"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    readonly: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "counted_qty" {
+    label: "Counted Qty"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 0
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "variance_qty" {
+    label: "Variance"
+    db_type: "computed_float"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "counted_qty - book_qty"
+    alert_if: "< 0"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "unit_value_inr" {
+    label: "Value / Unit (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "dynamic"
+    readonly: true
+    visible_to: ["admin", "cluster_lead"]
+    show_in_form: true
+    show_in_table: true
+  }
+  field "variance_value_inr" {
+    label: "Variance Value (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "variance_qty * unit_value_inr"
+    visible_to: ["admin", "cluster_lead"]
+    show_in_form: true
+    show_in_table: true
+  }
+  field "reason_code" {
+    label: "Reason"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "dynamic"
+    options: ["Cycle_Count", "Damage", "Theft_Loss", "Data_Entry_Error", "Scrap_Writeoff", "Found_Stock", "Opening_Balance"]
+    default: "Cycle_Count"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "notes" {
+    label: "What Happened"
+    db_type: "text"
+    ui_input: "textarea"
+    tier: "dynamic"
+    placeholder: "Needed for damage, loss and scrap write-offs"
+    show_in_form: true
+    show_in_table: false
+  }
+  field "created_by_name" {
+    label: "Counted By"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    readonly: true
+    show_in_form: false
+    show_in_table: true
+  }
+  field "approved_by" {
+    label: "Approved By"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "approved_at" {
+    label: "Approved At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "status" {
+    label: "Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Draft", "Approved", "Rejected"]
+    default: "Draft"
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@correlations {
+  link "material_sku" {
+    target_branch: "cl_inventory_branch"
+    target_store: "raw_materials"
+    key_field: "sku_code"
+    display_field: "material_name"
+    subtext_field: "available_stock_kg"
+    auto_fill {
+      book_qty: "available_stock_kg"
+      unit_value_inr: "cost_per_kg_inr"
+    }
+  }
+  link "fg_sku" {
+    target_branch: "cl_fg_branch"
+    target_store: "finished_goods"
+    key_field: "fg_sku"
+    display_field: "item_name"
+    subtext_field: "available_pcs"
+    auto_fill {
+      book_qty: "available_pcs"
+      unit_value_inr: "unit_selling_price_inr"
+    }
+  }
+}
+
+@constraints {
+  rule "item_picked" {
+    when: "(this.item_kind == 'Raw_Material' && !this.material_sku) || (this.item_kind == 'Finished_Good' && !this.fg_sku)"
+    error_message: "Pick the item you counted."
+  }
+  rule "one_item_per_count" {
+    when: "this.material_sku && this.fg_sku"
+    error_message: "A count is for one item. Make a separate count for the other one."
+  }
+  rule "writeoff_needs_note" {
+    when: "(this.reason_code == 'Damage' || this.reason_code == 'Theft_Loss' || this.reason_code == 'Scrap_Writeoff') && !this.notes"
+    error_message: "Write what happened: damage, loss and scrap write-offs need a note for the approver."
+  }
+}
+
+@workflow {
+  state_field: "status"
+  initial: "Draft"
+  lock_editing_in: ["Approved", "Rejected"]
+  transition "approve_count" {
+    from: "Draft"
+    to: "Approved"
+    label: "Approve & Post"
+    allowed_roles: ["admin", "cluster_lead"]
+    not_by_creator: true
+  }
+  transition "reject_count" {
+    from: "Draft"
+    to: "Rejected"
+    label: "Reject (Recount)"
+    allowed_roles: ["admin", "cluster_lead"]
+  }
+}
+
+@automation {
+  trigger "post_raw_variance" {
+    on: "state_changed"
+    when: "this.status == 'Approved' && this.item_kind == 'Raw_Material'"
+    target_branch: "cl_inventory_branch"
+    target_store: "raw_materials"
+    match_key: "sku_code == this.material_sku"
+    action: "increment"
+    target_field: "available_stock_kg"
+    by_value: "this.variance_qty"
+  }
+  trigger "post_fg_variance" {
+    on: "state_changed"
+    when: "this.status == 'Approved' && this.item_kind == 'Finished_Good'"
+    target_branch: "cl_fg_branch"
+    target_store: "finished_goods"
+    match_key: "fg_sku == this.fg_sku"
+    action: "increment"
+    target_field: "available_pcs"
+    by_value: "this.variance_qty"
+  }
+}
+
+@views {
+  kpi "Awaiting Approval" {
+    aggregate: "COUNT(count_id)"
+    filter: "status == 'Draft'"
+  }
+  kpi "Net Variance Posted" {
+    aggregate: "SUM(variance_value_inr)"
+    unit: "₹"
+    filter: "status == 'Approved'"
+  }
+  kpi "Write-offs" {
+    aggregate: "COUNT(count_id)"
+    filter: "status == 'Approved' && variance_qty < 0"
+  }
+  default_sort: "count_id desc"
+  exports: ["csv", "json"]
+}`;
+
+export const CL_CUSTOMER_RETURNS_OMD = `@meta {
+  title: "Customer Returns (RMA)"
+  code: "RT"
+  icon: "Undo2"
+  category: "Sales & CA"
+  schema_version: 1
+  description: "Returned pieces are inspected before any re-enter FG stock; the invoice is credited for what came back"
+}
+
+@tenancy {
+  mode: "strict_wall"
+  tenant_field: "cluster_id"
+  parent_rollup_roles: ["admin"]
+}
+
+@database {
+  branch: "cl_returns_branch"
+  store: "returns"
+  primary_key: "rma_id"
+  auto_id_format: "CRMA-{YYYY}-{SEQ:4}"
+}
+
+@access {
+  roles: ["admin", "cluster_lead"]
+  screen_view: ["admin", "cluster_lead"]
+  can_create: ["admin", "cluster_lead"]
+  can_edit: ["admin", "cluster_lead"]
+  can_delete: ["admin"]
+}
+
+@schema {
+  field "rma_id" {
+    label: "RMA No."
+    db_type: "string"
+    ui_input: "readonly_badge"
+    tier: "dynamic"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "cluster_id" {
+    label: "Cluster"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "static"
+    options: ["MOTHKUR_HANDLOOM", "PEMBARTHY_METALWARE"]
+    default: "MOTHKUR_HANDLOOM"
+    readonly: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "order_id" {
+    label: "Original Invoice"
+    db_type: "foreign_key"
+    ui_input: "searchable_dropdown"
+    tier: "dynamic"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "customer_name" {
+    label: "Customer"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    readonly: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "fg_sku" {
+    label: "Finished Good"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "static"
+    readonly: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "unit_price_inr" {
+    label: "Invoiced Price / pc (₹)"
+    db_type: "currency"
+    ui_input: "currency_box"
+    tier: "static"
+    readonly: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "gst_rate_pct" {
+    label: "GST %"
+    db_type: "float"
+    ui_input: "number_box"
+    tier: "static"
+    readonly: true
+    show_in_form: true
+    show_in_table: false
+  }
+  field "qty_returned_pcs" {
+    label: "Qty Returned (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 1
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "reason" {
+    label: "Reason"
+    db_type: "enum"
+    ui_input: "dropdown"
+    tier: "dynamic"
+    options: ["Weave_Defect", "Colour_Bleed", "Wrong_Item", "Excess_Qty"]
+    default: "Weave_Defect"
+    required: true
+    show_in_form: true
+    show_in_table: true
+  }
+  field "qty_restock_pcs" {
+    label: "Passed Inspection (pcs)"
+    db_type: "integer"
+    ui_input: "number_box"
+    tier: "dynamic"
+    min: 0
+    show_in_form: false
+    show_in_table: true
+  }
+  field "reject_pct" {
+    label: "Rejected %"
+    db_type: "computed_float"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 1
+    formula: "((qty_returned_pcs - qty_restock_pcs) / qty_returned_pcs) * 100"
+    compute_when: "qty_restock_pcs >= 0"
+    alert_if: "> 20"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "credit_note_inr" {
+    label: "Credit Note incl. GST (₹)"
+    db_type: "computed_currency"
+    ui_input: "live_formula_pill"
+    tier: "dynamic"
+    precision: 2
+    formula: "qty_returned_pcs * unit_price_inr * (1 + gst_rate_pct / 100)"
+    show_in_form: true
+    show_in_table: true
+  }
+  field "inspected_at" {
+    label: "Inspected At"
+    db_type: "datetime"
+    ui_input: "datetime_picker"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "inspected_by" {
+    label: "Inspected By"
+    db_type: "string"
+    ui_input: "text_box"
+    tier: "dynamic"
+    show_in_form: false
+    show_in_table: true
+  }
+  field "status" {
+    label: "Status"
+    db_type: "enum"
+    ui_input: "segmented_buttons"
+    tier: "dynamic"
+    options: ["Received", "Inspected"]
+    default: "Received"
+    show_in_form: true
+    show_in_table: true
+  }
+}
+
+@correlations {
+  link "order_id" {
+    target_branch: "cl_sales_branch"
+    target_store: "outlet_orders"
+    key_field: "order_id"
+    display_field: "customer_name"
+    subtext_field: "fg_sku"
+    filter: "status != 'Draft'"
+    auto_fill {
+      cluster_id: "cluster_id"
+      customer_name: "customer_name"
+      fg_sku: "fg_sku"
+      unit_price_inr: "unit_price_inr"
+      gst_rate_pct: "gst_rate_pct"
+    }
+  }
+}
+
+@constraints {
+  rule "no_more_than_shipped" {
+    when: "this.qty_returned_pcs > lookup.order_id.qty_pcs"
+    error_message: "More pieces are coming back than were shipped on this invoice."
+  }
+  rule "no_more_than_left" {
+    on: ["create"]
+    when: "this.qty_returned_pcs > lookup.order_id.qty_pcs - lookup.order_id.returned_pcs"
+    error_message: "More pieces are coming back than are left on this invoice (shipped minus earlier returns)."
+  }
+  rule "restock_within_return" {
+    on: ["inspect"]
+    when: "this.qty_restock_pcs > this.qty_returned_pcs"
+    error_message: "You cannot restock more pieces than came back."
+  }
+}
+
+@workflow {
+  state_field: "status"
+  initial: "Received"
+  lock_editing_in: ["Received", "Inspected"]
+  editable_when_locked: ["reason"]
+  transition "inspect" {
+    from: "Received"
+    to: "Inspected"
+    label: "Inspect, Restock & Credit"
+    allowed_roles: ["admin", "cluster_lead"]
+    requires: ["qty_restock_pcs"]
+  }
+}
+
+@automation {
+  trigger "restock_good_pieces" {
+    on: "state_changed"
+    when: "this.status == 'Inspected'"
+    target_branch: "cl_fg_branch"
+    target_store: "finished_goods"
+    match_key: "fg_sku == this.fg_sku"
+    action: "increment"
+    target_field: "available_pcs"
+    by_value: "this.qty_restock_pcs"
+  }
+  trigger "count_the_return" {
+    on: "record_created"
+    target_branch: "cl_sales_branch"
+    target_store: "outlet_orders"
+    match_key: "order_id == this.order_id"
+    action: "increment"
+    target_field: "returned_pcs"
+    by_value: "this.qty_returned_pcs"
+  }
+  trigger "credit_the_invoice" {
+    on: "state_changed"
+    when: "this.status == 'Inspected'"
+    target_branch: "cl_sales_branch"
+    target_store: "outlet_orders"
+    match_key: "order_id == this.order_id"
+    action: "increment"
+    target_field: "credited_inr"
+    by_value: "this.credit_note_inr"
+  }
+}
+
+@views {
+  kpi "Open Returns" {
+    aggregate: "COUNT(rma_id)"
+    filter: "status == 'Received'"
+  }
+  kpi "Pieces Back in Stock" {
+    aggregate: "SUM(qty_restock_pcs)"
+    unit: "pcs"
+  }
+  kpi "Credit Notes" {
+    aggregate: "SUM(credit_note_inr)"
+    unit: "₹"
+    filter: "status == 'Inspected'"
+  }
+  default_sort: "rma_id desc"
   exports: ["csv", "json", "tally_xml"]
 }`;
 
@@ -3085,6 +5858,24 @@ export const DEFAULT_MODULES: OmdModuleRecord[] = [
     source: VENDOR_WORKS_OMD,
     updatedAt: '2026-12-15T00:00:00.000Z',
   },
+  {
+    id: 'stock_counts',
+    companyId: 'apex_precision',
+    filename: 'stock_counts.omd',
+    title: 'Stock Counts & Adjustments',
+    description: 'Cycle counts and write-offs with a reason and a second approver',
+    source: STOCK_COUNTS_OMD,
+    updatedAt: '2026-12-22T00:00:00.000Z',
+  },
+  {
+    id: 'customer_returns',
+    companyId: 'apex_precision',
+    filename: 'customer_returns.omd',
+    title: 'Customer Returns (RMA)',
+    description: 'Returns inspected before restock; invoices credited',
+    source: CUSTOMER_RETURNS_OMD,
+    updatedAt: '2026-12-22T00:00:00.000Z',
+  },
 
   // ni-msme Artisan Clusters
   {
@@ -3149,6 +5940,24 @@ export const DEFAULT_MODULES: OmdModuleRecord[] = [
     description: 'Electricity bills, maintenance, shed rent & wages with payment status',
     source: CL_EXPENSES_OMD,
     updatedAt: '2026-12-09T00:00:00.000Z',
+  },
+  {
+    id: 'cl_stock_counts',
+    companyId: 'nimsme_clusters',
+    filename: 'cl_stock_counts.omd',
+    title: 'Stock Counts & Adjustments',
+    description: 'Cluster cycle counts and write-offs with a reason and a second approver',
+    source: CL_STOCK_COUNTS_OMD,
+    updatedAt: '2026-12-22T00:00:00.000Z',
+  },
+  {
+    id: 'cl_customer_returns',
+    companyId: 'nimsme_clusters',
+    filename: 'cl_customer_returns.omd',
+    title: 'Customer Returns (RMA)',
+    description: 'Cluster returns inspected before restock; invoices credited',
+    source: CL_CUSTOMER_RETURNS_OMD,
+    updatedAt: '2026-12-22T00:00:00.000Z',
   },
 ];
 
@@ -3215,6 +6024,9 @@ const SEED_MACHINES: RecordData[] = [
 const SEED_RAW_MATERIALS: RecordData[] = [
   {
     sku_code: 'RM-001',
+    supplier_state: 'Haryana',
+    hsn_code: '7221',
+    gst_rate_pct: 18,
     material_name: 'SS-304 Cold Heading Wire Rod (8mm)',
     alloy_grade: 'SS-304',
     supplier_name: 'Jindal Stainless Wire Ltd',
@@ -3225,6 +6037,9 @@ const SEED_RAW_MATERIALS: RecordData[] = [
   },
   {
     sku_code: 'RM-002',
+    supplier_state: 'Jharkhand',
+    hsn_code: '7213',
+    gst_rate_pct: 18,
     material_name: 'EN-8 Carbon Steel Coil (10mm)',
     alloy_grade: 'EN-8',
     supplier_name: 'Tata Steel Long Products',
@@ -3235,6 +6050,9 @@ const SEED_RAW_MATERIALS: RecordData[] = [
   },
   {
     sku_code: 'RM-003',
+    supplier_state: 'Gujarat',
+    hsn_code: '7407',
+    gst_rate_pct: 18,
     material_name: 'Brass C360 Hex Bar (12mm)',
     alloy_grade: 'Brass-C360',
     supplier_name: 'Jamnagar Brass Extrusions',
@@ -3245,6 +6063,9 @@ const SEED_RAW_MATERIALS: RecordData[] = [
   },
   {
     sku_code: 'RM-004',
+    supplier_state: 'Maharashtra',
+    hsn_code: '7228',
+    gst_rate_pct: 18,
     material_name: 'EN-19 High-Tensile Alloy Rod (12mm)',
     alloy_grade: 'EN-19',
     supplier_name: 'Mahindra Sanyo Special Steel',
@@ -3260,31 +6081,119 @@ const SEED_POS: RecordData[] = [
     po_id: 'PO-2026-0001',
     material_sku: 'RM-003',
     supplier_name: 'Jamnagar Brass Extrusions',
+    supplier_state: 'Gujarat',
+    supply_type: 'Inter_State',
+    hsn_code: '7407',
+    gst_rate_pct: 18,
     ordered_qty_kg: 400,
     po_rate_inr: 640,
     expected_delivery_at: isoAgo(180), // Delayed!
-    received_at: '',
     po_status: 'Delayed',
     payment_status: 'Unpaid',
-    paid_at: '',
   },
   {
     po_id: 'PO-2026-0002',
     material_sku: 'RM-001',
     supplier_name: 'Jindal Stainless Wire Ltd',
+    supplier_state: 'Haryana',
+    supply_type: 'Inter_State',
+    hsn_code: '7221',
+    gst_rate_pct: 18,
     ordered_qty_kg: 500,
     po_rate_inr: 285,
     expected_delivery_at: isoAhead(1440),
-    received_at: '',
     po_status: 'In_Transit',
+    payment_status: 'Unpaid',
+  },
+  // Received deliveries: each is a coil lot (heat no.) that batches draw from.
+  {
+    po_id: 'PO-2026-0003',
+    material_sku: 'RM-001',
+    supplier_name: 'Jindal Stainless Wire Ltd',
+    supplier_state: 'Haryana',
+    supply_type: 'Inter_State',
+    hsn_code: '7221',
+    gst_rate_pct: 18,
+    ordered_qty_kg: 1300,
+    po_rate_inr: 285,
+    expected_delivery_at: isoAgo(20400),
+    received_qty_kg: 1300,
+    accepted_qty_kg: 1290,
+    rejection_note: 'Surface seams on the outer turns of one coil',
+    heat_lot_no: 'JSL-H23117',
+    mtc_no: 'JSL/MTC/23117',
+    received_at: isoAgo(20160),
+    po_status: 'Received',
+    payments: [{ paid_on: isoAgo(19000), amount_inr: 433827, mode: 'Bank', reference: 'UTR-HDFC-88120', recorded_by: 'Vikram Patel' }],
     payment_status: 'Paid',
-    paid_at: isoAgo(1200),
+    paid_at: isoAgo(19000),
+  },
+  {
+    po_id: 'PO-2026-0004',
+    material_sku: 'RM-002',
+    supplier_name: 'Tata Steel Long Products',
+    supplier_state: 'Jharkhand',
+    supply_type: 'Inter_State',
+    hsn_code: '7213',
+    gst_rate_pct: 18,
+    ordered_qty_kg: 900,
+    po_rate_inr: 118,
+    expected_delivery_at: isoAgo(14600),
+    received_qty_kg: 920,
+    accepted_qty_kg: 920,
+    heat_lot_no: 'TSLP-8826',
+    mtc_no: 'TSLP/QA/8826',
+    received_at: isoAgo(14400),
+    po_status: 'Received',
+    payments: [{ paid_on: isoAgo(12000), amount_inr: 60000, mode: 'Bank', reference: 'UTR-SBI-77310', recorded_by: 'Vikram Patel' }],
+    payment_status: 'Partial',
+  },
+  {
+    po_id: 'PO-2026-0005',
+    material_sku: 'RM-003',
+    supplier_name: 'Jamnagar Brass Extrusions',
+    supplier_state: 'Gujarat',
+    supply_type: 'Inter_State',
+    hsn_code: '7407',
+    gst_rate_pct: 18,
+    ordered_qty_kg: 170,
+    po_rate_inr: 640,
+    expected_delivery_at: isoAgo(4500),
+    received_qty_kg: 170,
+    accepted_qty_kg: 165,
+    rejection_note: 'Two bar ends out of size',
+    heat_lot_no: 'JBE-C360-0412',
+    received_at: isoAgo(4320),
+    po_status: 'Received',
+    payment_status: 'Unpaid',
+  },
+  {
+    po_id: 'PO-2026-0006',
+    material_sku: 'RM-004',
+    supplier_name: 'Mahindra Sanyo Special Steel',
+    supplier_state: 'Maharashtra',
+    supply_type: 'Intra_State',
+    hsn_code: '7228',
+    gst_rate_pct: 18,
+    ordered_qty_kg: 565,
+    po_rate_inr: 165,
+    expected_delivery_at: isoAgo(10200),
+    received_qty_kg: 565,
+    accepted_qty_kg: 565,
+    heat_lot_no: 'MSSS-44871',
+    mtc_no: 'MSSS/TC/44871',
+    received_at: isoAgo(10080),
+    po_status: 'Received',
+    payment_status: 'Unpaid',
   },
 ];
 
 const SEED_FG: RecordData[] = [
   {
     fg_sku: 'FG-001',
+    hsn_code: '7318',
+    gst_rate_pct: 18,
+    at_vendor_pcs: 80,
     unit_weight_kg: 0.02,
     item_name: 'M8x30 SS-304 Hex Flange Bolt',
     warehouse_bin: 'RACK-A1',
@@ -3293,6 +6202,9 @@ const SEED_FG: RecordData[] = [
   },
   {
     fg_sku: 'FG-002',
+    hsn_code: '7318',
+    gst_rate_pct: 18,
+    at_vendor_pcs: 2330,
     unit_weight_kg: 0.025,
     item_name: 'M10x40 EN-8 High-Tensile Stud',
     warehouse_bin: 'RACK-B3',
@@ -3301,6 +6213,9 @@ const SEED_FG: RecordData[] = [
   },
   {
     fg_sku: 'FG-003',
+    hsn_code: '7318',
+    gst_rate_pct: 18,
+    at_vendor_pcs: 0,
     unit_weight_kg: 0.016,
     item_name: 'M12 Brass C360 Spacer Nut',
     warehouse_bin: 'RACK-C2',
@@ -3315,12 +6230,12 @@ const SEED_BATCH_LOGS: RecordData[] = [
     outlet_id: 'OUTLET-A',
     machine_code: 'CH-01',
     machine_name_snapshot: 'National 5-Die Cold Header CH-01',
-    material_sku: 'RM-001',
+    materials: [
+      { material_sku: 'RM-001', qty_kg: 50, rate_inr: 285, lot_po_id: 'PO-2026-0003', heat_lot_no: 'JSL-H23117' },
+    ],
     fg_sku: 'FG-001',
-    qty_issued_kg: 50,
     unit_weight_kg: 0.02,
     good_output_pcs: 2440,
-    unit_cost_inr: 285,
     started_at: isoAgo(520),
     completed_at: isoAgo(390),
     operator_notes: 'SS-304 M8x30 hex flange bolts — smooth cold heading run.',
@@ -3332,12 +6247,12 @@ const SEED_BATCH_LOGS: RecordData[] = [
     outlet_id: 'OUTLET-A',
     machine_code: 'TR-04',
     machine_name_snapshot: 'Saspi Flat-Die Thread Roller TR-04',
-    material_sku: 'RM-002',
+    materials: [
+      { material_sku: 'RM-002', qty_kg: 60, rate_inr: 118, lot_po_id: 'PO-2026-0004', heat_lot_no: 'TSLP-8826' },
+    ],
     fg_sku: 'FG-002',
-    qty_issued_kg: 60,
     unit_weight_kg: 0.025,
     good_output_pcs: 2330,
-    unit_cost_inr: 118,
     started_at: isoAgo(350),
     completed_at: isoAgo(210),
     operator_notes: 'EN-8 M10 thread rolling run.',
@@ -3349,12 +6264,12 @@ const SEED_BATCH_LOGS: RecordData[] = [
     outlet_id: 'OUTLET-A',
     machine_code: 'CH-01',
     machine_name_snapshot: 'National 5-Die Cold Header CH-01',
-    material_sku: 'RM-003',
+    materials: [
+      { material_sku: 'RM-003', qty_kg: 30, rate_inr: 640, lot_po_id: 'PO-2026-0005', heat_lot_no: 'JBE-C360-0412' },
+    ],
     fg_sku: 'FG-003',
-    qty_issued_kg: 30,
     unit_weight_kg: 0.016,
     good_output_pcs: 1720,
-    unit_cost_inr: 640,
     started_at: isoAgo(160),
     completed_at: '',
     operator_notes: 'Brass C360 slight die wear observed; flagged for QC inspection.',
@@ -3368,11 +6283,11 @@ const SEED_BATCH_LOGS: RecordData[] = [
     outlet_id: 'OUTLET-A',
     machine_code: 'CG-02',
     machine_name_snapshot: 'Cincinnati Centerless Grinder CG-02',
-    material_sku: 'RM-004',
+    materials: [
+      { material_sku: 'RM-004', qty_kg: 45, rate_inr: 165, lot_po_id: 'PO-2026-0006', heat_lot_no: 'MSSS-44871' },
+    ],
     fg_sku: 'FG-002',
-    qty_issued_kg: 45,
     unit_weight_kg: 0.025,
-    unit_cost_inr: 165,
     started_at: isoAgo(95),
     completed_at: '',
     operator_notes: 'Precision shaft grinding for Grade 10.9 studs.',
@@ -3387,11 +6302,22 @@ const SEED_OUTLET_SALES: RecordData[] = [
     outlet_id: 'OUTLET-A',
     order_type: 'Bulk_Order',
     fg_sku: 'FG-001',
+    batch_ref: 'BTH-2026-0001',
     customer_name: 'Bharat Auto Components Pvt Ltd',
-    qty_pcs: 2500,
+    customer_gstin: '27AABCB4521K1Z3',
+    place_of_supply: 'Maharashtra',
+    supply_type: 'Intra_State',
+    hsn_code: '7318',
+    gst_rate_pct: 18,
+    qty_pcs: 2300,
     unit_price_inr: 6.5,
+    credited_inr: 0,
+    returned_pcs: 120,
+    payments: [{ paid_on: isoAgo(720), amount_inr: 17641, mode: 'Bank', reference: 'UTR-ICICI-55021', recorded_by: 'Vikram Patel' }],
     payment_status: 'Paid',
     paid_at: isoAgo(720),
+    dispatched_at: isoAgo(2900),
+    invoiced_at: isoAgo(2880),
     status: 'Invoiced',
     // Shipped before it was invoiced: lets a delete return its pieces.
     _posted_triggers: ['deduct_fg_on_dispatch'],
@@ -3403,10 +6329,16 @@ const SEED_OUTLET_SALES: RecordData[] = [
     order_type: 'Outlet_Sale',
     fg_sku: 'FG-003',
     customer_name: 'Nashik Precision Motors',
+    place_of_supply: 'Maharashtra',
+    supply_type: 'Intra_State',
+    hsn_code: '7318',
+    gst_rate_pct: 18,
     qty_pcs: 1200,
     unit_price_inr: 11.5,
-    payment_status: 'Unpaid',
-    paid_at: '',
+    credited_inr: 0,
+    payments: [{ paid_on: isoAgo(1500), amount_inr: 8000, mode: 'UPI', reference: 'UPI-NPM-4471', recorded_by: 'Priya Deshmukh' }],
+    payment_status: 'Partial',
+    dispatched_at: isoAgo(50400),
     status: 'Dispatched',
     created_by: 'usr_mgr_b',
   },
@@ -3416,10 +6348,15 @@ const SEED_OUTLET_SALES: RecordData[] = [
     order_type: 'Bulk_Order',
     fg_sku: 'FG-002',
     customer_name: 'Godavari Agri Machinery',
+    customer_gstin: '36AAGCG7712M1Z8',
+    place_of_supply: 'Telangana',
+    supply_type: 'Inter_State',
+    hsn_code: '7318',
+    gst_rate_pct: 18,
     qty_pcs: 800,
     unit_price_inr: 8.0,
+    credited_inr: 0,
     payment_status: 'Unpaid',
-    paid_at: '',
     status: 'Draft',
     created_by: 'usr_mgr_b',
   },
@@ -3441,6 +6378,7 @@ const SEED_EXPENSES: RecordData[] = [
     category: 'Workshop_Rent',
     description: 'Nashik Depot Monthly Warehouse Rent',
     amount_inr: 18000,
+    payments: [{ paid_on: isoAgo(2880), amount_inr: 18000, mode: 'Bank', reference: 'NEFT-DEPOT-1203', recorded_by: 'Vikram Patel' }],
     payment_status: 'Paid',
     paid_at: isoAgo(2880),
   },
@@ -3487,6 +6425,9 @@ const SEED_VENDOR_WORKS: RecordData[] = [
     work_id: 'VW-2026-0001',
     outlet_id: 'OUTLET-A',
     batch_ref: 'BTH-2026-0001',
+    fg_sku: 'FG-001',
+    origin_batch_status: 'Completed',
+    from_type: 'Plant',
     hop_seq: 1,
     from_place: 'Bay A Forming (CH-01)',
     vendor_code: 'VND-001',
@@ -3494,13 +6435,14 @@ const SEED_VENDOR_WORKS: RecordData[] = [
     process_step: 'Zinc_Coating',
     assigned_to: 'Ramesh Nair',
     qty_sent_pcs: 2440,
-    qty_returned_pcs: 2425,
+    qty_returned_pcs: 2345,
+    qty_forwarded_pcs: 80, // the lab sample went on to VW-2026-0002
     dispatched_at: isoAgo(1800),
     due_at: isoAgo(360),
     completed_at: isoAgo(570),
     actual_hours: 20.5,
     last_channel: 'WhatsApp',
-    last_update_note: 'Coating batch done, 9.2um clear pass. Ready for next lab hop.',
+    last_update_note: 'Coating done, 9.2um clear pass. 2,345 back in-house, 80 sent on to the lab, 15 rejected for patchy coating.',
     vendor_cost_inr: 6400,
     status: 'Returned',
   },
@@ -3508,6 +6450,10 @@ const SEED_VENDOR_WORKS: RecordData[] = [
     work_id: 'VW-2026-0002',
     outlet_id: 'OUTLET-A',
     batch_ref: 'BTH-2026-0001',
+    fg_sku: 'FG-001',
+    origin_batch_status: 'Completed',
+    from_type: 'Vendor',
+    prev_work_id: 'VW-2026-0001',
     hop_seq: 2,
     from_place: 'Shree Balaji Zinc Coaters',
     vendor_code: 'VND-002',
@@ -3516,6 +6462,7 @@ const SEED_VENDOR_WORKS: RecordData[] = [
     assigned_to: 'Vikram Patel',
     qty_sent_pcs: 80,
     qty_returned_pcs: 0,
+    qty_forwarded_pcs: 0,
     dispatched_at: isoAgo(480),
     due_at: isoAhead(240),
     completed_at: '',
@@ -3529,6 +6476,9 @@ const SEED_VENDOR_WORKS: RecordData[] = [
     work_id: 'VW-2026-0003',
     outlet_id: 'OUTLET-A',
     batch_ref: 'BTH-2026-0002',
+    fg_sku: 'FG-002',
+    origin_batch_status: 'Completed',
+    from_type: 'Plant',
     hop_seq: 1,
     from_place: 'Bay B Threading (TR-04)',
     vendor_code: 'VND-003',
@@ -3537,6 +6487,7 @@ const SEED_VENDOR_WORKS: RecordData[] = [
     assigned_to: 'Ramesh Nair',
     qty_sent_pcs: 2330,
     qty_returned_pcs: 0,
+    qty_forwarded_pcs: 0,
     dispatched_at: isoAgo(1920),
     due_at: isoAgo(840),
     completed_at: '',
@@ -3550,6 +6501,9 @@ const SEED_VENDOR_WORKS: RecordData[] = [
     work_id: 'VW-2026-0004',
     outlet_id: 'OUTLET-A',
     batch_ref: 'BTH-2026-0003',
+    fg_sku: 'FG-003',
+    origin_batch_status: 'QC_Hold',
+    from_type: 'Plant',
     hop_seq: 1,
     from_place: 'QC Hold Cage (CH-01 lot)',
     vendor_code: 'VND-002',
@@ -3558,6 +6512,7 @@ const SEED_VENDOR_WORKS: RecordData[] = [
     assigned_to: 'Aarav Mehta',
     qty_sent_pcs: 40,
     qty_returned_pcs: 0,
+    qty_forwarded_pcs: 0,
     dispatched_at: isoAgo(210),
     due_at: isoAhead(1230),
     completed_at: '',
@@ -3650,6 +6605,9 @@ const SEED_CL_MACHINES: RecordData[] = [
 const SEED_CL_RAW_MATERIALS: RecordData[] = [
   {
     sku_code: 'CRM-001',
+    supplier_state: 'Telangana',
+    hsn_code: '5205',
+    gst_rate_pct: 5,
     reorder_level_kg: 40,
     cluster_id: 'MOTHKUR_HANDLOOM',
     material_name: 'Mercerized 80s Cotton Warp Thread',
@@ -3660,6 +6618,9 @@ const SEED_CL_RAW_MATERIALS: RecordData[] = [
   },
   {
     sku_code: 'CRM-002',
+    supplier_state: 'Telangana',
+    hsn_code: '3204',
+    gst_rate_pct: 18,
     reorder_level_kg: 30,
     cluster_id: 'MOTHKUR_HANDLOOM',
     material_name: 'Natural Indigo & Crimson Vat Dye',
@@ -3670,6 +6631,9 @@ const SEED_CL_RAW_MATERIALS: RecordData[] = [
   },
   {
     sku_code: 'CRM-003',
+    supplier_state: 'Telangana',
+    hsn_code: '7409',
+    gst_rate_pct: 18,
     reorder_level_kg: 60,
     cluster_id: 'PEMBARTHY_METALWARE',
     material_name: '20-Gauge Sheet Brass Roll',
@@ -3680,6 +6644,9 @@ const SEED_CL_RAW_MATERIALS: RecordData[] = [
   },
   {
     sku_code: 'CRM-004',
+    supplier_state: 'Telangana',
+    hsn_code: '7403',
+    gst_rate_pct: 18,
     reorder_level_kg: 50,
     cluster_id: 'PEMBARTHY_METALWARE',
     material_name: 'Bell-Metal Bronze Casting Ingot',
@@ -3698,10 +6665,13 @@ const SEED_CL_POS: RecordData[] = [
     supplier_name: 'Nalgonda Eco Dyes',
     ordered_qty_kg: 50,
     po_rate_inr: 1250,
+    supplier_state: 'Telangana',
+    supply_type: 'Intra_State',
+    hsn_code: '3204',
+    gst_rate_pct: 18,
     expected_delivery_at: isoAgo(240), // Delayed
     po_status: 'Delayed',
     payment_status: 'Unpaid',
-    paid_at: '',
   },
   {
     po_id: 'CPO-2026-0002',
@@ -3710,16 +6680,21 @@ const SEED_CL_POS: RecordData[] = [
     supplier_name: 'Warangal Alloy Traders',
     ordered_qty_kg: 120,
     po_rate_inr: 840,
+    supplier_state: 'Telangana',
+    supply_type: 'Intra_State',
+    hsn_code: '7403',
+    gst_rate_pct: 18,
     expected_delivery_at: isoAhead(720),
     po_status: 'Ordered',
     payment_status: 'Unpaid',
-    paid_at: '',
   },
 ];
 
 const SEED_CL_FG: RecordData[] = [
   {
     fg_sku: 'CFG-001',
+    hsn_code: '5208',
+    gst_rate_pct: 5,
     unit_weight_kg: 0.55,
     cluster_id: 'MOTHKUR_HANDLOOM',
     item_name: 'Mothkur Ikat Cotton Saree (Crimson)',
@@ -3728,6 +6703,8 @@ const SEED_CL_FG: RecordData[] = [
   },
   {
     fg_sku: 'CFG-002',
+    hsn_code: '6214',
+    gst_rate_pct: 5,
     unit_weight_kg: 0.22,
     cluster_id: 'MOTHKUR_HANDLOOM',
     item_name: 'Handloom Dupatta & Stole Bundle',
@@ -3736,6 +6713,8 @@ const SEED_CL_FG: RecordData[] = [
   },
   {
     fg_sku: 'CFG-003',
+    hsn_code: '7418',
+    gst_rate_pct: 5,
     unit_weight_kg: 2.4,
     cluster_id: 'PEMBARTHY_METALWARE',
     item_name: 'Pembarthy Engraved Brass Urli Bowl (14")',
@@ -3744,6 +6723,8 @@ const SEED_CL_FG: RecordData[] = [
   },
   {
     fg_sku: 'CFG-004',
+    hsn_code: '7418',
+    gst_rate_pct: 5,
     unit_weight_kg: 0.85,
     cluster_id: 'PEMBARTHY_METALWARE',
     item_name: 'Hand-Beaten Temple Deepam Lamp',
@@ -3786,10 +6767,20 @@ const SEED_CL_SALES: RecordData[] = [
     order_type: 'Bulk_Order',
     fg_sku: 'CFG-001',
     customer_name: 'Telangana Handloom Emporium (Hyderabad)',
+    customer_gstin: '36AAATT5512Q1Z4',
+    place_of_supply: 'Telangana',
+    supply_type: 'Intra_State',
+    hsn_code: '5208',
+    gst_rate_pct: 5,
+    eway_bill_no: '361204553187',
     qty_pcs: 25,
     unit_price_inr: 2200,
+    credited_inr: 0,
+    returned_pcs: 2,
+    payments: [{ paid_on: isoAgo(600), amount_inr: 57750, mode: 'Bank', reference: 'UTR-APGVB-30211', recorded_by: 'Srinivas Rao' }],
     payment_status: 'Paid',
     paid_at: isoAgo(600),
+    dispatched_at: isoAgo(1500),
     status: 'Dispatched',
   },
   {
@@ -3798,10 +6789,14 @@ const SEED_CL_SALES: RecordData[] = [
     order_type: 'Outlet_Sale',
     fg_sku: 'CFG-002',
     customer_name: 'Mothkur Retail Outlet Counter',
+    place_of_supply: 'Telangana',
+    supply_type: 'Intra_State',
+    hsn_code: '6214',
+    gst_rate_pct: 5,
     qty_pcs: 10,
     unit_price_inr: 950,
+    credited_inr: 0,
     payment_status: 'Unpaid',
-    paid_at: '',
     status: 'Draft',
   },
   {
@@ -3810,10 +6805,15 @@ const SEED_CL_SALES: RecordData[] = [
     order_type: 'Bulk_Order',
     fg_sku: 'CFG-003',
     customer_name: 'Lepakshi Handicrafts Bulk Indent',
+    customer_gstin: '37AAACL3349F1Z6',
+    place_of_supply: 'Andhra_Pradesh',
+    supply_type: 'Inter_State',
+    hsn_code: '7418',
+    gst_rate_pct: 5,
     qty_pcs: 15,
     unit_price_inr: 3400,
+    credited_inr: 0,
     payment_status: 'Unpaid',
-    paid_at: '',
     status: 'Draft',
   },
 ];
@@ -3834,6 +6834,7 @@ const SEED_CL_EXPENSES: RecordData[] = [
     category: 'Shed_Rent',
     description: 'Mothkur Sales Outlet & Weaving Shed Rent',
     amount_inr: 12000,
+    payments: [{ paid_on: isoAgo(4000), amount_inr: 12000, mode: 'Bank', reference: 'NEFT-SHED-0912', recorded_by: 'Srinivas Rao' }],
     payment_status: 'Paid',
     paid_at: isoAgo(4000),
   },
@@ -3845,6 +6846,76 @@ const SEED_CL_EXPENSES: RecordData[] = [
     amount_inr: 4800,
     payment_status: 'Unpaid',
     paid_at: '',
+  },
+];
+
+// --- SEED: stock counts and customer returns ---
+const SEED_STOCK_COUNTS: RecordData[] = [
+  {
+    count_id: 'STC-2026-0001',
+    item_kind: 'Raw_Material',
+    material_sku: 'RM-002',
+    book_qty: 860,
+    counted_qty: 852,
+    unit_value_inr: 118,
+    reason_code: 'Cycle_Count',
+    notes: 'Coil ends re-weighed on the floor scale; 8 kg short of book.',
+    status: 'Draft',
+    created_by: 'usr_sup_a',
+    created_by_name: 'Ramesh Nair',
+    created_at: isoAgo(90),
+  },
+];
+
+const SEED_RETURNS: RecordData[] = [
+  {
+    rma_id: 'RMA-2026-0001',
+    outlet_id: 'OUTLET-A',
+    order_id: 'INV-2026-0001',
+    customer_name: 'Bharat Auto Components Pvt Ltd',
+    fg_sku: 'FG-001',
+    unit_price_inr: 6.5,
+    gst_rate_pct: 18,
+    qty_returned_pcs: 120,
+    reason: 'Plating_Defect',
+    status: 'Received',
+    created_by: 'usr_owner',
+    created_at: isoAgo(300),
+  },
+];
+
+const SEED_CL_STOCK_COUNTS: RecordData[] = [
+  {
+    count_id: 'CSC-2026-0001',
+    cluster_id: 'MOTHKUR_HANDLOOM',
+    item_kind: 'Finished_Good',
+    fg_sku: 'CFG-002',
+    book_qty: 84,
+    counted_qty: 82,
+    unit_value_inr: 950,
+    reason_code: 'Damage',
+    notes: 'Two dupattas water-stained after the shed roof leak.',
+    status: 'Draft',
+    created_by: 'cl_mothkur',
+    created_by_name: 'Lakshmi Devi',
+    created_at: isoAgo(120),
+  },
+];
+
+const SEED_CL_RETURNS: RecordData[] = [
+  {
+    rma_id: 'CRMA-2026-0001',
+    cluster_id: 'MOTHKUR_HANDLOOM',
+    order_id: 'CSL-2026-0001',
+    customer_name: 'Telangana Handloom Emporium (Hyderabad)',
+    fg_sku: 'CFG-001',
+    unit_price_inr: 2200,
+    gst_rate_pct: 5,
+    qty_returned_pcs: 2,
+    reason: 'Weave_Defect',
+    status: 'Received',
+    created_by: 'cl_regional_mgr',
+    created_at: isoAgo(200),
   },
 ];
 
@@ -4093,9 +7164,14 @@ const DEFAULT_APEX_WORKFLOW_PHASES: WorkflowPhaseTemplate[] = [
   },
 ];
 
-const SEED_VERSION = 8;
+const SEED_VERSION = 9;
 
 let activeSeedPromise: Promise<OmdModuleRecord[]> | null = null;
+
+/** True when this browser holds data from an older demo than the app ships. */
+export async function isDemoDataOutdated(): Promise<boolean> {
+  return (await branchManager.getSeedVersion()) < SEED_VERSION && (await branchManager.getAllModules()).length > 0;
+}
 
 export async function ensureDemoSeeded(forceReset = false): Promise<OmdModuleRecord[]> {
   if (activeSeedPromise) {
@@ -4105,14 +7181,10 @@ export async function ensureDemoSeeded(forceReset = false): Promise<OmdModuleRec
   activeSeedPromise = (async () => {
     try {
       if (!forceReset) {
-        const seedVer = await branchManager.getSeedVersion();
+        // Records typed into this browser are never wiped by an app update, even when the demo
+        // changed: isDemoDataOutdated() tells the screen, and only Reset Demo Data erases.
         const existing = await branchManager.getAllModules();
-        if (seedVer >= SEED_VERSION && existing.length > 0) {
-          return existing;
-        }
-        if (existing.length > 0) {
-          await branchManager.clearAllDatabases();
-        }
+        if (existing.length > 0) return existing;
       } else {
         await branchManager.clearAllDatabases();
       }
@@ -4134,6 +7206,10 @@ export async function ensureDemoSeeded(forceReset = false): Promise<OmdModuleRec
         cl_batch_log: SEED_CL_BATCHES,
         cl_sales_orders: SEED_CL_SALES,
         cl_expenses: SEED_CL_EXPENSES,
+        stock_counts: SEED_STOCK_COUNTS,
+        customer_returns: SEED_RETURNS,
+        cl_stock_counts: SEED_CL_STOCK_COUNTS,
+        cl_customer_returns: SEED_CL_RETURNS,
       };
 
       for (const mod of DEFAULT_MODULES) {

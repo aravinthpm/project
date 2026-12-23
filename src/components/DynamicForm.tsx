@@ -18,7 +18,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { branchManager, CorrelationOption } from '../db/branchManager';
+import { branchManager, CorrelationOption, isSystemTable } from '../db/branchManager';
 import {
   computeRecordFields,
   evaluateAlertIf,
@@ -78,6 +78,7 @@ function buildInitialDraft(
     draft[config.workflow.state_field] = config.workflow.initial;
   }
   for (const sub of config.sub_schemas) {
+    if (isSystemTable(sub)) continue; // filled by the system (payments)
     const emptyRow: RecordData = {};
     for (const col of sub.fields) {
       if (col.default !== undefined) emptyRow[col.name] = col.default;
@@ -94,6 +95,8 @@ interface SearchableCorrelationSelectProps {
   value: string;
   currentUser: DemoUser;
   sourceConfig: OmdConfig;
+  /** The record (or line over its record) being edited; a link filter reads it as this.<col>. */
+  context?: RecordData;
   inputRef?: (el: HTMLElement | null) => void;
   onSelect: (value: string, raw?: RecordData) => void;
 }
@@ -104,6 +107,7 @@ const SearchableCorrelationSelect: React.FC<SearchableCorrelationSelectProps> = 
   value,
   currentUser,
   sourceConfig,
+  context,
   inputRef,
   onSelect,
 }) => {
@@ -137,6 +141,7 @@ const SearchableCorrelationSelect: React.FC<SearchableCorrelationSelectProps> = 
         link,
         currentUser,
         sourceConfig,
+        context,
       );
       setOptions(results);
       setHasFetched(true);
@@ -429,6 +434,9 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
       ),
   );
   const isGovernanceMode = Boolean(isLockedState && config.governance);
+  // A closed record without @governance opens with only its editable_when_locked fields live.
+  const lockedOut = (f: FieldSchema) =>
+    isLockedState && !isGovernanceMode && !(config.workflow?.editable_when_locked ?? []).includes(f.name);
   const hasStaticFields = useMemo(
     () => config.schema.some((f) => f.tier === 'static'),
     [config.schema],
@@ -695,7 +703,7 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
 
     for (const field of visibleFields) {
       if (field.name === config.database.primary_key && !isEdit) continue;
-      if (isComputedDbType(field.db_type)) continue;
+      if (isComputedDbType(field.db_type) || field.readonly) continue;
       if (field.mask_unless && !field.mask_unless.includes(currentRole)) continue;
 
       const val = computedDraft[field.name];
@@ -716,10 +724,18 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
       }
     }
 
+    // A field hidden by visible_when (the raw material once "Finished Good" is picked) is not sent.
+    const submitted: RecordData = { ...computedDraft };
+    for (const f of config.schema) {
+      if (f.visible_when && !evaluateFilter(f.visible_when, computedDraft, computedDraft, currentUser)) {
+        delete submitted[f.name];
+      }
+    }
+
     setIsSaving(true);
     try {
       await onSubmitRecord(
-        computedDraft,
+        submitted,
         isEdit,
         isGovernanceMode ? govReason.trim() : undefined,
         isEdit && !isGovernanceMode ? staticReason.trim() || undefined : undefined,
@@ -965,6 +981,38 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
             );
           }
 
+          if (field.readonly || (isEdit && field.posted_only) || lockedOut(field)) {
+            const shown =
+              val === undefined || val === null || val === ''
+                ? '—'
+                : typeof val === 'number'
+                  ? val.toLocaleString('en-IN')
+                  : field.db_type === 'datetime' && !Number.isNaN(Date.parse(String(val)))
+                    ? new Date(String(val)).toLocaleString('en-IN', {
+                        day: '2-digit',
+                        month: 'short',
+                        year: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })
+                    : String(val);
+            return (
+              <div key={field.name} className={colSpanClass}>
+                {renderLabel()}
+                <div className="px-3 py-2 rounded-lg bg-slate-100 border border-slate-200 text-sm text-slate-700 flex items-center justify-between gap-2">
+                  <span className="font-mono truncate">{shown}</span>
+                  <span className="text-[10px] text-slate-500 shrink-0">
+                    {field.readonly
+                      ? 'Set by the system'
+                      : lockedOut(field)
+                        ? `Locked: ${String(editingRecord?.[config.workflow?.state_field ?? ''] ?? '')}`
+                        : 'Changes only via postings / stock count'}
+                  </span>
+                </div>
+              </div>
+            );
+          }
+
           if (field.ui_input === 'readonly_badge') {
             const badgeText = isEdit ? String(val ?? '') : nextAutoId;
             return (
@@ -1037,6 +1085,7 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
                   value={String(val ?? '')}
                   currentUser={currentUser}
                   sourceConfig={config}
+                  context={computedDraft}
                   inputRef={(el) => {
                     fieldRefs.current[field.name] = el;
                   }}
@@ -1262,6 +1311,43 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
         const rows = Array.isArray(computedDraft[table.name])
           ? (computedDraft[table.name] as RecordData[])
           : [];
+        if (isSystemTable(table)) {
+          if (!isEdit || rows.length === 0) return null;
+          const cols = table.fields.filter((c) => c.show_in_table);
+          return (
+            <div key={table.name} className="px-5 pb-5">
+              <div className="border border-slate-200 rounded-xl overflow-x-auto">
+                <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-700">
+                  {table.label} ({rows.length}) · recorded by the system
+                </div>
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="text-[11px] uppercase text-slate-500">
+                      {cols.map((c) => (
+                        <th key={c.name} className="px-3 py-2 font-semibold">{c.label}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {rows.map((r, i) => (
+                      <tr key={i}>
+                        {cols.map((c) => (
+                          <td key={c.name} className="px-3 py-1.5 font-mono text-slate-700">
+                            {c.db_type === 'datetime' && r[c.name]
+                              ? new Date(String(r[c.name])).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
+                              : c.db_type === 'currency'
+                                ? `₹${Number(r[c.name] ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`
+                                : String(r[c.name] ?? '—')}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          );
+        }
         const columns = table.fields.filter(
           (c) => !c.visible_to || c.visible_to.includes(currentRole),
         );
@@ -1312,8 +1398,19 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
                                   value={String(cellVal ?? '')}
                                   currentUser={currentUser}
                                   sourceConfig={config}
+                                  context={{ ...computedDraft, ...row }}
                                   onSelect={(key, raw) => {
                                     updateSubSchemaRow(table, rIdx, col, key);
+                                    // A pick that narrows another column (lots of this material) resets it.
+                                    for (const other of table.fields) {
+                                      const otherLink = correlationByField.get(`${table.name}.${other.name}`);
+                                      if (other.name === col.name || !otherLink?.filter?.includes(`this.${col.name}`)) continue;
+                                      updateSubSchemaRow(table, rIdx, other, '');
+                                      for (const local of Object.keys(otherLink.auto_fill ?? {})) {
+                                        const target = table.fields.find((f) => f.name === local);
+                                        if (target) updateSubSchemaRow(table, rIdx, target, '');
+                                      }
+                                    }
                                     for (const [local, src] of Object.entries(
                                       link?.auto_fill ?? {},
                                     )) {
@@ -1326,6 +1423,13 @@ export const DynamicForm: React.FC<DynamicFormProps> = ({
                                     }
                                   }}
                                 />
+                              </td>
+                            );
+                          }
+                          if (col.readonly) {
+                            return (
+                              <td key={col.name} className="px-3 py-2 font-mono text-xs text-slate-700">
+                                {cellVal === undefined || cellVal === null || cellVal === '' ? '—' : String(cellVal)}
                               </td>
                             );
                           }
