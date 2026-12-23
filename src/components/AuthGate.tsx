@@ -30,6 +30,17 @@ export const AuthLoginScreen: React.FC<AuthGateProps> = ({ onLogin }) => {
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">
             Operational Markdown (.omd) Platform
           </h1>
+          <p className="text-xs text-slate-500">
+            by{' '}
+            <a
+              href="https://gaganlabs.co.in"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-semibold text-indigo-300 hover:text-indigo-200"
+            >
+              Gagan Labs
+            </a>
+          </p>
           <p className="text-sm text-slate-400 max-w-2xl mx-auto">
             Select a company workspace and demo account level. Start as{' '}
             <strong className="text-indigo-300">Admin</strong> for full setup, or test

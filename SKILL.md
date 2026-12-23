@@ -5,6 +5,8 @@ description: Run, operate and extend the .omd operational ERP (Apex Precision Fa
 
 # SKILL.md: using the `.omd` ERP
 
+Built by [Gagan Labs](https://gaganlabs.co.in).
+
 The ERP runs a manufacturing business from purchase to payment: buy raw material, make batches on machines, send work out to vendors, sell finished goods and collect the money. Every screen is a declarative `.omd` module (see [LANG.md](LANG.md)). The engine underneath keeps stock honest: material leaves inventory when it is issued, finished goods arrive when a batch completes, and stock leaves only when an order is dispatched.
 
 ## 1. Run it
